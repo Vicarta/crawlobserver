@@ -28,11 +28,12 @@ type Fetcher struct {
 	client      *http.Client
 	userAgent   string
 	maxBodySize int64
+	pressure    *pressureController
 }
 
 // New creates a new Fetcher. When tlsProfile is non-empty, the transport uses
 // utls to mimic the chosen browser's TLS fingerprint.
-func New(userAgent string, timeout time.Duration, maxBodySize int64, dialOpts DialOptions, tlsProfile TLSProfile) *Fetcher {
+func New(userAgent string, timeout time.Duration, maxBodySize int64, dialOpts DialOptions, tlsProfile TLSProfile, pressure ...PressureConfig) *Fetcher {
 	f := &Fetcher{
 		userAgent:   userAgent,
 		maxBodySize: maxBodySize,
@@ -51,6 +52,10 @@ func New(userAgent string, timeout time.Duration, maxBodySize int64, dialOpts Di
 	var rt http.RoundTripper = transport
 	if tlsProfile != "" {
 		rt = utlsTransport(tlsProfile, dialFn, transport)
+	}
+	if len(pressure) > 0 {
+		f.pressure = newPressureController(pressure[0])
+		rt = &primaryPressureTransport{base: rt, controller: f.pressure, timeout: timeout}
 	}
 
 	allowPrivate := dialOpts.AllowPrivateIPs
@@ -125,6 +130,7 @@ func (f *Fetcher) FetchWithContextValidators(ctx context.Context, targetURL stri
 
 	// Create redirect tracker for this request
 	tracker := &redirectTracker{}
+	ctx = context.WithValue(ctx, primaryPressureRequestKey{}, true)
 	ctx = context.WithValue(ctx, redirectTrackerKey{}, tracker)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
@@ -143,7 +149,15 @@ func (f *Fetcher) FetchWithContextValidators(ctx context.Context, targetURL stri
 		req.Header.Set("If-Modified-Since", validators.LastModified)
 	}
 
-	resp, err := f.client.Do(req)
+	client := f.client
+	if f.pressure != nil {
+		// Permit waits are scheduler time. The transport applies the network
+		// timeout to each primary attempt after its permit has been acquired.
+		primary := *f.client
+		primary.Timeout = 0
+		client = &primary
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		result.Error = CategorizeError(err)
 		result.Duration = time.Since(start)

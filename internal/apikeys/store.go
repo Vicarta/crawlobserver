@@ -507,6 +507,7 @@ func NewStore(dbPath string) (*Store, error) {
 			delta_candidate_coverage_percent REAL NOT NULL DEFAULT 100,
 			delta_status_5xx_percent REAL NOT NULL DEFAULT 5,
 			delta_status_5xx_min_pages INTEGER NOT NULL DEFAULT 5,
+			server_error_confirmations INTEGER NOT NULL DEFAULT 2,
 			delta_require_canaries INTEGER NOT NULL DEFAULT 0,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)
@@ -526,6 +527,7 @@ func NewStore(dbPath string) (*Store, error) {
 		"ALTER TABLE project_quality_settings ADD COLUMN status_5xx_min_delta INTEGER NOT NULL DEFAULT 5",
 		"ALTER TABLE project_quality_settings ADD COLUMN delta_status_5xx_percent REAL NOT NULL DEFAULT 5",
 		"ALTER TABLE project_quality_settings ADD COLUMN delta_status_5xx_min_pages INTEGER NOT NULL DEFAULT 5",
+		"ALTER TABLE project_quality_settings ADD COLUMN server_error_confirmations INTEGER NOT NULL DEFAULT 2",
 		"ALTER TABLE project_quality_settings ADD COLUMN delta_require_canaries INTEGER NOT NULL DEFAULT 0",
 	} {
 		db.Exec(col) // ignore duplicate column errors
@@ -706,6 +708,10 @@ func NewStore(dbPath string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("setting database permissions: %w", err)
 		}
+	}
+	if err := migrateProjectPrimaryRequestPressureSettings(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrating project primary request pressure settings: %w", err)
 	}
 
 	return &Store{db: db}, nil

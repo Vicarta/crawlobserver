@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/url"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -88,6 +89,12 @@ func applyStoreLinkPositionOverride(cfg *config.CrawlerConfig, override *bool) {
 	}
 }
 
+func applyPrimaryRequestPressureOverride(cfg *config.CrawlerConfig, override *config.PrimaryRequestPressureConfig) {
+	if override != nil {
+		cfg.PrimaryRequestPressure = *override
+	}
+}
+
 // queuedCrawl holds a crawl waiting for a semaphore slot.
 type queuedCrawl struct {
 	sessionID string
@@ -144,47 +151,50 @@ func (m *Manager) LastError(sessionID string) string {
 
 // CrawlRequest holds parameters for starting a new crawl.
 type CrawlRequest struct {
-	Seeds                        []string                `json:"seeds"`
-	SessionSeedURLs              []string                `json:"session_seed_urls,omitempty"`
-	MaxPages                     int                     `json:"max_pages"`
-	DiscoveryBudget              *int                    `json:"discovery_budget,omitempty"`
-	MaxDepth                     int                     `json:"max_depth"`
-	Workers                      int                     `json:"workers"`
-	Delay                        string                  `json:"delay"`
-	StoreHTML                    bool                    `json:"store_html"`
-	StoreLinkPosition            *bool                   `json:"store_link_position,omitempty"`
-	ReservedSessionID            string                  `json:"-"`
-	CrawlScope                   string                  `json:"crawl_scope"`
-	ProjectID                    *string                 `json:"project_id"`
-	CheckExternalLinks           *bool                   `json:"check_external_links"`
-	ExternalLinkWorkers          int                     `json:"external_link_workers"`
-	RetryStatusCode              int                     `json:"retry_status_code"`
-	UserAgent                    string                  `json:"user_agent"`
-	CrawlSitemapOnly             bool                    `json:"crawl_sitemap_only"`
-	FetchSitemaps                *bool                   `json:"fetch_sitemaps"`
-	CheckPageResources           *bool                   `json:"check_page_resources"`
-	ResourceWorkers              int                     `json:"resource_workers"`
-	TLSProfile                   string                  `json:"tls_profile"`
-	JSRenderMode                 string                  `json:"js_render_mode"`
-	JSRenderMaxPages             int                     `json:"js_render_max_pages"`
-	JSRenderTimeout              string                  `json:"js_render_timeout"`
-	FollowJSLinks                bool                    `json:"follow_js_links"`
-	SourceIP                     string                  `json:"source_ip"`
-	ForceIPv4                    bool                    `json:"force_ipv4"`
-	ExtractorSetID               string                  `json:"extractor_set_id"`
-	IgnoreRobots                 bool                    `json:"ignore_robots"`
-	ExcludePatterns              []string                `json:"exclude_patterns"`
-	MeasureCWV                   bool                    `json:"measure_cwv"`
-	FullRecrawl                  bool                    `json:"full_recrawl"`
-	Label                        string                  `json:"label"`
-	DeltaPlannedPages            int                     `json:"delta_planned_pages,omitempty"`
-	DeltaPlan                    *config.DeltaPlanConfig `json:"delta_plan,omitempty"`
-	InitialSitemaps              []storage.SitemapRow    `json:"-"`
-	InitialSitemapURLs           []storage.SitemapURLRow `json:"-"`
-	RetryMaxRetries              *int                    `json:"retry_max_retries"`
-	RetryBackoffSeconds          int                     `json:"retry_backoff_seconds"`
-	IncludeFooterLinksInPageRank *bool                   `json:"include_footer_links_in_pagerank,omitempty"`
-	FooterSelectorPatterns       []string                `json:"footer_selector_patterns,omitempty"`
+	Seeds                        []string                             `json:"seeds"`
+	SessionSeedURLs              []string                             `json:"session_seed_urls,omitempty"`
+	MaxPages                     int                                  `json:"max_pages"`
+	DiscoveryBudget              *int                                 `json:"discovery_budget,omitempty"`
+	MaxDepth                     int                                  `json:"max_depth"`
+	Workers                      int                                  `json:"workers"`
+	Delay                        string                               `json:"delay"`
+	StoreHTML                    bool                                 `json:"store_html"`
+	StoreLinkPosition            *bool                                `json:"store_link_position,omitempty"`
+	ReservedSessionID            string                               `json:"-"`
+	CrawlScope                   string                               `json:"crawl_scope"`
+	ProjectID                    *string                              `json:"project_id"`
+	CheckExternalLinks           *bool                                `json:"check_external_links"`
+	ExternalLinkWorkers          int                                  `json:"external_link_workers"`
+	RetryStatusCode              int                                  `json:"retry_status_code"`
+	UserAgent                    string                               `json:"user_agent"`
+	CrawlSitemapOnly             bool                                 `json:"crawl_sitemap_only"`
+	FetchSitemaps                *bool                                `json:"fetch_sitemaps"`
+	CheckPageResources           *bool                                `json:"check_page_resources"`
+	ResourceWorkers              int                                  `json:"resource_workers"`
+	TLSProfile                   string                               `json:"tls_profile"`
+	JSRenderMode                 string                               `json:"js_render_mode"`
+	JSRenderMaxPages             int                                  `json:"js_render_max_pages"`
+	JSRenderTimeout              string                               `json:"js_render_timeout"`
+	FollowJSLinks                bool                                 `json:"follow_js_links"`
+	SourceIP                     string                               `json:"source_ip"`
+	ForceIPv4                    bool                                 `json:"force_ipv4"`
+	ExtractorSetID               string                               `json:"extractor_set_id"`
+	IgnoreRobots                 bool                                 `json:"ignore_robots"`
+	ExcludePatterns              []string                             `json:"exclude_patterns"`
+	MeasureCWV                   bool                                 `json:"measure_cwv"`
+	FullRecrawl                  bool                                 `json:"full_recrawl"`
+	Label                        string                               `json:"label"`
+	DeltaPlannedPages            int                                  `json:"delta_planned_pages,omitempty"`
+	DeltaPlan                    *config.DeltaPlanConfig              `json:"delta_plan,omitempty"`
+	PrimaryRequestPressure       *config.PrimaryRequestPressureConfig `json:"-"`
+	InitialSitemaps              []storage.SitemapRow                 `json:"-"`
+	InitialSitemapURLs           []storage.SitemapURLRow              `json:"-"`
+	InitialSitemapAudit          *storage.SitemapObservationRow       `json:"-"`
+	InitialSitemapEvidence       []storage.SitemapURLEvidenceRow      `json:"-"`
+	RetryMaxRetries              *int                                 `json:"retry_max_retries"`
+	RetryBackoffSeconds          int                                  `json:"retry_backoff_seconds"`
+	IncludeFooterLinksInPageRank *bool                                `json:"include_footer_links_in_pagerank,omitempty"`
+	FooterSelectorPatterns       []string                             `json:"footer_selector_patterns,omitempty"`
 }
 
 // StartCrawl launches a new crawl session in background. Returns the session ID.
@@ -215,6 +225,7 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	if req.DeltaPlan != nil {
 		crawlerCfg.DeltaPlan = req.DeltaPlan
 	}
+	applyPrimaryRequestPressureOverride(&crawlerCfg, req.PrimaryRequestPressure)
 	if req.MaxDepth > 0 {
 		crawlerCfg.MaxDepth = req.MaxDepth
 	}
@@ -315,7 +326,7 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 		if baselineID == "" {
 			baselineID = req.DeltaPlan.BaselineSessionID
 		}
-		validators, err := m.store.PageHTTPValidators(context.Background(), baselineID, req.Seeds)
+		validators, err := m.store.PageHTTPValidators(context.Background(), baselineID, deltaConditionalSeeds(req.Seeds, req.DeltaPlan))
 		if err != nil {
 			return "", fmt.Errorf("loading delta HTTP validators: %w", err)
 		}
@@ -329,6 +340,9 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	engine.session.ProjectID = req.ProjectID
 	engine.session.Label = req.Label
 	engine.SetInitialSitemapObservation(req.InitialSitemaps, req.InitialSitemapURLs)
+	if req.InitialSitemapAudit != nil {
+		engine.SetInitialSitemapAudit(*req.InitialSitemapAudit, req.InitialSitemapEvidence)
+	}
 	engine.includeFooterLinksInPageRank = boolValue(req.IncludeFooterLinksInPageRank, true)
 	engine.footerSelectorPatterns = append([]string(nil), req.FooterSelectorPatterns...)
 	engine.sitemapOnly = cfg.Crawler.CrawlSitemapOnly
@@ -380,6 +394,13 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	}
 
 	return sessionID, nil
+}
+
+func deltaConditionalSeeds(seeds []string, plan *config.DeltaPlanConfig) []string {
+	return slices.DeleteFunc(slices.Clone(seeds), func(url string) bool {
+		// A 304 has no fresh page outcome and cannot clear a quarantined 5xx.
+		return slices.Contains(plan.CandidateSources[url], config.DeltaSourcePendingServerErrors)
+	})
 }
 
 // StopCrawl stops a running crawl session or removes it from the queue.

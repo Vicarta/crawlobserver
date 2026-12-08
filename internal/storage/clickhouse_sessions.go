@@ -599,6 +599,9 @@ func (s *Store) deleteSession(ctx context.Context, sessionID string, allowSnapsh
 		"robots_txt",
 		"sitemaps",
 		"sitemap_urls",
+		"sitemap_observations",
+		"sitemap_url_evidence",
+		"sitemap_url_dispositions",
 		"external_link_checks",
 		"page_resource_checks",
 		"page_resource_refs",
@@ -617,6 +620,8 @@ func (s *Store) deleteSession(ctx context.Context, sessionID string, allowSnapsh
 		"crawl_quality_promotion_events",
 		"crawl_quality_action_events",
 		"pagerank_evidence",
+		"current_snapshot_server_errors",
+		"current_snapshot_delta_preparations",
 	}
 	for _, table := range dataTables {
 		q := fmt.Sprintf("ALTER TABLE crawlobserver.%s DROP PARTITION ?", table)

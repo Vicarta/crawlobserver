@@ -5,16 +5,22 @@
     getProjectOrphan404CleanupPreview,
     getProjectDeltaSettings,
     getProjectPageRankRecomputeStatus,
+    getProjectPrimaryRequestPressureSettings,
     updateProjectDeltaSettings,
+    updateProjectPrimaryRequestPressureSettings,
   } from '../api.js';
 
   let { projectId, isAdmin, onerror } = $props();
 
   let settings = $state(null);
+  let pressureSettings = $state(null);
   let loading = $state(false);
   let saving = $state(false);
+  let savingPressure = $state(false);
   let message = $state('');
   let messageTone = $state('muted');
+  let pressureMessage = $state('');
+  let pressureMessageTone = $state('muted');
   let cleanupPreview = $state(null);
   let loadingCleanupPreview = $state(false);
   let runningCleanup = $state(false);
@@ -31,7 +37,10 @@
   async function load() {
     loading = true;
     try {
-      settings = await getProjectDeltaSettings(projectId);
+      [settings, pressureSettings] = await Promise.all([
+        getProjectDeltaSettings(projectId),
+        getProjectPrimaryRequestPressureSettings(projectId),
+      ]);
       loadedPageRankSettings = pageRankSettingsSignature(settings);
       pollPageRankRecomputeStatus(false);
     } catch (e) {
@@ -74,6 +83,27 @@
     } finally {
       saving = false;
     }
+  }
+
+  async function savePressureSettings() {
+    if (!isAdmin || !pressureSettings) return;
+    savingPressure = true;
+    pressureMessage = '';
+    pressureMessageTone = 'muted';
+    try {
+      pressureSettings = await updateProjectPrimaryRequestPressureSettings(projectId, pressureSettings);
+      pressureMessage = 'Primary request settings saved';
+      pressureMessageTone = 'success';
+    } catch (e) {
+      pressureMessage = e.message;
+      pressureMessageTone = 'error';
+    } finally {
+      savingPressure = false;
+    }
+  }
+
+  function usesGlobalPressureDefaults(value) {
+    return !value?.updated_at || value.updated_at.startsWith('0001-01-01');
   }
 
   async function previewOrphan404Cleanup() {
@@ -162,8 +192,54 @@
 
 {#if loading}
   <div class="empty-state"><p>Loading project settings...</p></div>
-{:else if settings}
+{:else if settings && pressureSettings}
   <div class="project-settings-shell">
+    <section class="project-settings-panel">
+      <div class="settings-copy">
+        <p class="eyebrow">Primary Fetch</p>
+        <h3>Per-origin pressure</h3>
+        <p>{usesGlobalPressureDefaults(pressureSettings) ? 'Using global defaults' : 'Project override saved'}</p>
+      </div>
+      <div class="settings-stack">
+        <div class="pressure-grid">
+          <label class="settings-field">
+            <span>Max in-flight per origin</span>
+            <input type="number" min="1" max="100" step="1" bind:value={pressureSettings.max_in_flight_per_origin} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Minimum start interval (ms)</span>
+            <input type="number" min="0" max="60000" step="1" bind:value={pressureSettings.minimum_start_interval_ms} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Failure window (requests)</span>
+            <input type="number" min="1" max="10000" step="1" bind:value={pressureSettings.failure_window} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Failures before cooldown</span>
+            <input type="number" min="1" max={pressureSettings.failure_window} step="1" bind:value={pressureSettings.failure_trigger} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Initial cooldown (ms)</span>
+            <input type="number" min="1" max="600000" step="1" bind:value={pressureSettings.initial_cooldown_ms} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Maximum cooldown (ms)</span>
+            <input type="number" min={pressureSettings.initial_cooldown_ms} max="600000" step="1" bind:value={pressureSettings.maximum_cooldown_ms} disabled={!isAdmin} />
+          </label>
+          <label class="settings-field">
+            <span>Successes to recover</span>
+            <input type="number" min="1" max="10000" step="1" bind:value={pressureSettings.recovery_successes} disabled={!isAdmin} />
+          </label>
+        </div>
+        <div class="settings-actions pressure-actions">
+          {#if pressureMessage}<span class="settings-message" class:success={pressureMessageTone === 'success'} class:error={pressureMessageTone === 'error'} aria-live="polite">{pressureMessage}</span>{/if}
+          <button class="btn btn-primary" onclick={savePressureSettings} disabled={!isAdmin || savingPressure}>
+            {savingPressure ? 'Saving...' : 'Save pressure settings'}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <section class="project-settings-panel">
       <div class="settings-copy">
         <p class="eyebrow">Crawl Rules</p>
@@ -364,6 +440,21 @@
     gap: 16px;
   }
 
+  .pressure-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .pressure-grid input {
+    min-width: 0;
+  }
+
+  .pressure-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
   .settings-hint {
     margin: 0;
     color: var(--text-muted);
@@ -439,6 +530,10 @@
 
   @media (max-width: 900px) {
     .project-settings-panel {
+      grid-template-columns: 1fr;
+    }
+
+    .pressure-grid {
       grid-template-columns: 1fr;
     }
   }

@@ -314,9 +314,14 @@ Pages і URL Detail використовують спільну source classific
 
 ### Sitemaps
 
-- URLs present both in crawl and sitemap.
-- Crawled-only та sitemap-only URLs.
-- Sitemap coverage totals і drilldowns.
+- Reports → Sitemaps розрізняє знайдені HTML-сторінки, прямі `404/410`, редиректи,
+  інші помилки та URL без результату сканування. Для редиректу видно початковий і
+  кінцевий HTTP-статуси. Попередні спостереження не вважаються свіжою перевіркою.
+- Сторінки поза sitemap розділені на придатні для додавання, очікувані винятки
+  та випадки без достатніх збережених доказів. Є фільтровані списки й CSV.
+- Перевірка `<lastmod>` відрізняє відсутні, некоректні, майбутні й суперечливі
+  значення; порівнює валідну дату з джерелом дати сторінки, не вважаючи жодну
+  з дат остаточним доказом зміни. Історична метрика `sitemap_only` не змінена.
 
 ### International
 
@@ -641,6 +646,11 @@ shared rendered metadata shell diagnostics без site-specific правил.
   evaluator/rules, current quality revision, newest PageRank evidence і lineage
   quality-baseline сесії.
 - Sitemap membership оновлюється лише після trusted fresh promotion.
+- Daily Delta готує окремий знімок, перевіряє PageRank і публікує новий указівник
+  лише після успішного запису. До публікації попередній знімок не змінюється.
+- Одиничний 5xx не замінює раніше доступну сторінку чи її вихідні посилання.
+  Окремі Daily Delta підтверджують перехід; успішна перевірка очищає очікування.
+  Вихідні результати сканувань не переписуються.
 - Перед будь-якою Current Snapshot mutation Delta promotion повторно звіряє
   selector revision, complete fresh observation та exact published
   `current_session_id`/snapshot revision/content watermark із plan. Stale або
@@ -662,6 +672,14 @@ shared rendered metadata shell diagnostics без site-specific правил.
   minimum internal links та indexability expectations.
 - Окремі Daily Delta gates для crawled/launch coverage, sitemap candidate size,
   candidate representation та 5xx share.
+- Частка 5xx для Full Crawl і Daily Delta обчислюється за фінальними рядками
+  ClickHouse (500–599). Неповні метрики не дозволяють публікувати знімок.
+- Project Quality показує окремо 5xx, які чекають підтвердження, і підтверджені
+  помилки Current Snapshot. Адміністратор налаштовує кількість незалежних
+  перевірок; за замовчуванням їх дві.
+- Project Settings: ліміт одночасних запитів до кожного origin, інтервал між
+  запитами, поріг 5xx/таймаутів, пауза й умови відновлення. Ефективні налаштування
+  фіксуються в конфігурації сесії. Підсумок навантаження доступний у Project Quality.
 - Blocking gates не дозволяють bad crawl/delta змінити Current Snapshot.
 - Project Quality UI для thresholds, canaries і result details.
 - Quality status доступний через API для зовнішніх агентів.

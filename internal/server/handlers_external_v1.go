@@ -92,11 +92,11 @@ type externalV1PageRank struct {
 }
 
 // Existing middleware validates configured API keys, sessions, or Basic Auth.
-// The versioned integration contract never inherits an unauthenticated local server.
-func (s *Server) requireExternalV1Auth(next http.HandlerFunc) http.HandlerFunc {
+// New evidence contracts never inherit an unauthenticated local server.
+func (s *Server) requireConfiguredEvidenceAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.keyStore == nil && (s.cfg.Server.Username == "" || s.cfg.Server.Password == "") {
-			writeError(w, http.StatusUnauthorized, "authentication is required for versioned evidence")
+			writeError(w, http.StatusUnauthorized, "authentication is required for evidence")
 			return
 		}
 		next(w, r)

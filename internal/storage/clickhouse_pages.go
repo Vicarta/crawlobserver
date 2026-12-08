@@ -37,6 +37,11 @@ func (s *Store) InsertPages(ctx context.Context, pages []PageRow) error {
 			images_count, images_no_alt, hreflang,
 			lang, og_title, og_description, og_image, schema_types,
 			page_created_at, page_modified_at,
+			page_modified_source, page_modified_precision, page_modified_provenance,
+			sitemap_eligibility_state, sitemap_eligibility_reason, sitemap_eligibility_source_session_id,
+			sitemap_eligibility_policy_json, sitemap_eligibility_policy_hash,
+			outcome_source_session_id, sitemap_observation_cohort_id, outcome_observed_at,
+			outcome_status_code, outcome_final_status_code, requested_url,
 			headers, redirect_chain, body_size, fetch_duration_ms,
 			content_encoding, x_robots_tag,
 			error, depth, found_on, pagerank, content_hash, body_html, body_truncated, crawled_at,
@@ -89,6 +94,39 @@ func (s *Store) InsertPages(ctx context.Context, pages []PageRow) error {
 		if err != nil {
 			return fmt.Errorf("marshalling structured-data report for %s: %w", p.URL, err)
 		}
+		pageModifiedSource := p.PageModifiedSource
+		if pageModifiedSource == "" {
+			pageModifiedSource = "unknown"
+		}
+		pageModifiedPrecision := p.PageModifiedPrecision
+		if pageModifiedPrecision == "" {
+			pageModifiedPrecision = "unknown"
+		}
+		eligibilityState := p.SitemapEligibilityState
+		if eligibilityState == "" {
+			eligibilityState = "unknown"
+		}
+		eligibilityReason := p.SitemapEligibilityReason
+		if eligibilityReason == "" {
+			eligibilityReason = "legacy_unknown"
+		}
+		outcomeSourceSessionID := p.OutcomeSourceSessionID
+		outcomeObservedAt := p.OutcomeObservedAt
+		if outcomeObservedAt.IsZero() {
+			outcomeObservedAt = p.CrawledAt
+			if outcomeObservedAt.IsZero() {
+				outcomeObservedAt = time.Unix(0, 0).UTC()
+			}
+		}
+		requestedURL := p.RequestedURL
+		outcomeStatusCode := p.OutcomeStatusCode
+		if outcomeStatusCode == 0 {
+			outcomeStatusCode = p.StatusCode
+		}
+		outcomeFinalStatusCode := p.OutcomeFinalStatusCode
+		if outcomeFinalStatusCode == 0 {
+			outcomeFinalStatusCode = p.StatusCode
+		}
 
 		// Convert redirect chain to ClickHouse tuple format
 		chain := make([][]interface{}, len(p.RedirectChain))
@@ -111,6 +149,11 @@ func (s *Store) InsertPages(ctx context.Context, pages []PageRow) error {
 			p.ImagesCount, p.ImagesNoAlt, hreflang,
 			p.Lang, p.OGTitle, p.OGDescription, p.OGImage, p.SchemaTypes,
 			p.PageCreatedAt, p.PageModifiedAt,
+			pageModifiedSource, pageModifiedPrecision, p.PageModifiedProvenance,
+			eligibilityState, eligibilityReason, p.SitemapEligibilitySourceSessionID,
+			p.SitemapEligibilityPolicyJSON, p.SitemapEligibilityPolicyHash,
+			outcomeSourceSessionID, p.SitemapObservationCohortID, outcomeObservedAt,
+			outcomeStatusCode, outcomeFinalStatusCode, requestedURL,
 			p.Headers, chain, p.BodySize, p.FetchDurationMs,
 			p.ContentEncoding, p.XRobotsTag,
 			p.Error, p.Depth, p.FoundOn, p.PageRank, p.ContentHash, p.BodyHTML, p.BodyTruncated, p.CrawledAt,

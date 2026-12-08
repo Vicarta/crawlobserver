@@ -45,6 +45,64 @@ func TestNewSession(t *testing.T) {
 	}
 }
 
+func TestNewEngineAppliesPrimaryRequestPressureConfig(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, "<html><body>ok</body></html>")
+	}))
+	defer server.Close()
+
+	pressure := config.DefaultPrimaryRequestPressureConfig()
+	pressure.MaxInFlightPerOrigin = 1
+	cfg := &config.Config{Crawler: config.CrawlerConfig{
+		Timeout:                2 * time.Second,
+		MaxBodySize:            1024,
+		AllowPrivateIPs:        true,
+		PrimaryRequestPressure: pressure,
+	}}
+	engine := NewEngine(cfg, nil)
+	results := make(chan *fetcher.FetchResult, 2)
+	for i := 0; i < 2; i++ {
+		go func(i int) {
+			results <- engine.fetch.FetchWithContext(context.Background(), fmt.Sprintf("%s/page-%d", server.URL, i), 0, "")
+		}(i)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not reach the test origin")
+	}
+	select {
+	case <-started:
+		t.Fatal("engine exceeded configured per-origin in-flight cap")
+	case <-time.After(25 * time.Millisecond):
+	}
+	release <- struct{}{}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("second request did not start after the first permit was released")
+	}
+	release <- struct{}{}
+	for i := 0; i < 2; i++ {
+		select {
+		case result := <-results:
+			if result.Error != "" {
+				t.Errorf("page fetch failed: %s", result.Error)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for page fetches")
+		}
+	}
+}
+
 func TestParseWorkerNotModifiedPersistsOnlyRawPageEvidence(t *testing.T) {
 	zeroBudget := 0
 	cfg := &config.Config{

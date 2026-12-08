@@ -269,6 +269,37 @@ write, import, or repair crawl evidence. Normal authentication bookkeeping still
 applies. HTTP 429 indicates rate limiting (`Retry-After`); HTTP 503 indicates
 startup. The existing unversioned routes and their response contracts are unchanged.
 
+### Sitemap And Page Availability
+
+`GET /api/sessions/{session_id}/sitemap-audit` returns a typed summary without
+fetching the site. `GET /api/sessions/{session_id}/sitemap-audit/rows` returns
+`rows`, `total`, `limit`, and `offset`. Use `universe=sitemap` (the default) or
+`universe=crawl_only`. Both accept `category`, `q`, `status`, `lineage`,
+`sort=url|category`, and `direction=asc|desc`. The sitemap universe also supports
+`source`, `classification` (lastmod), and `verdict`. `limit` permits 1–1000 rows.
+
+`not_crawled` is not a missing page. Only direct 404/410 is `missing_404_410`;
+301 → 404 is `redirect` with terminal 404. Partial observations are lower bounds;
+prior-cohort page rows are latest-known evidence, not fresh crawl coverage.
+The normalized summary does not redefine the legacy raw-loc `sitemap_only` count.
+Missing lastmod is allowed. Its date and the page date are claims. Comparable
+rows expose signed `delta_value = page_modified - sitemap_lastmod` in UTC days
+or milliseconds; non-comparable and future claims have null values and units.
+
+### Current Snapshot 5xx Protection
+
+`GET /api/projects/{project_id}/current-snapshot/server-errors?limit=25&offset=0`
+returns `snapshot_session_id`, `pending` and `confirmed` totals, and rows with
+URL, observed status, and independent crawl session references. A pending row
+does not replace the previous current page. A rejected attempt does not make
+the previously published Current Snapshot untrusted. Use session quality
+findings to distinguish aggregate rejection from a pending page transition.
+Transport pressure is persisted on new crawl sessions under
+`Config.PrimaryRequestPressure`; an absent summary is not a measured zero.
+`GET /api/projects/{project_id}/primary-request-pressure` returns the project's
+effective policy; `PUT` is admin-only and validates integer request limits and
+millisecond intervals. A policy change applies to subsequent crawl starts.
+
 External link checks:
 
 ```bash

@@ -1,0 +1,6 @@
+# Phase 26 verification
+
+- Typed Sitemap report and API keep attempt coverage, direct availability, immutable eligibility, raw/source evidence, and lastmod/date claims separate. The legacy raw-loc coverage API is unchanged.
+- Local fixture checks include direct 404/410, requested redirect vs. terminal failure, blocked/not scheduled, date precision and future boundary, prior-cohort evidence, invalid identity and deterministic filtered drilldown. Export/import v2 preserves owners and observed source lineage; older archives read with legacy/unknown evidence.
+- Local ClickHouse exercised the exact report queries and Current Snapshot path. A disposable SQL archive/restore rehearsal restored the expected sitemap row. The shadow CLI reconciled good evidence, rejected a deliberately inconsistent observation, and ClickHouse explicitly denied its write probe under `readonly=1`. See `SERVER_RUNBOOK.md` for production backup, archive checks, isolated restore, app-only rollback and explicit release stop conditions.
+- Production checkpoints are still open: verify backup and isolated restore with the real archive, run read-only shadow against explicit prior sessions, then separately approve and verify the app-only rollout. Local fixtures do not replace these gates or production desktop/mobile verification. No crawl or production migration was started here.

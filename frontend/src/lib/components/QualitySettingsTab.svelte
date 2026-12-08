@@ -1,6 +1,9 @@
 <script>
   import {
     getProjectQualitySettings,
+    getCurrentSnapshotServerErrors,
+    getSessionsPaginated,
+    getSessionQuality,
     updateProjectQualitySettings,
     getProjectCanaries,
     createProjectCanary,
@@ -15,6 +18,12 @@
   let message = $state('');
   let settings = $state(null);
   let canaries = $state([]);
+  let serverErrors = $state(null);
+  let serverErrorOffset = $state(0);
+  let serverErrorsUnavailable = $state(false);
+  let latestSession = $state(null);
+  let latestQuality = $state(null);
+  let originPressure = $state([]);
   let editingCanary = $state(newCanary());
 
   const numberFields = [
@@ -27,8 +36,8 @@
     ['internal_links_min_delta', 'Internal links min delta', 'Minimum absolute internal link change.'],
     ['status_404_percent', '404 growth %', '404 growth warning threshold.'],
     ['status_404_min_delta', '404 min delta', 'Minimum absolute 404 growth.'],
-    ['status_5xx_percent', '5xx growth %', '5xx growth blocking threshold.'],
-    ['status_5xx_min_delta', '5xx min delta', 'Minimum absolute 5xx growth before blocking.'],
+    ['status_5xx_percent', 'Full crawl 5xx max %', 'Blocks on final 5xx share or growth against the trusted baseline.'],
+    ['status_5xx_min_delta', 'Full crawl 5xx min pages', 'Minimum 5xx count or growth before applying the threshold.'],
     ['noindex_percent', 'Noindex growth %', 'Noindex growth warning threshold.'],
     ['noindex_min_delta', 'Noindex min delta', 'Minimum absolute noindex growth.'],
     ['redirect_percent', 'Redirect growth %', 'Redirect growth warning threshold.'],
@@ -48,6 +57,7 @@
     ['delta_candidate_coverage_percent', 'Delta candidate coverage %', 'Minimum launched candidate URLs that must appear in crawl results.'],
     ['delta_status_5xx_percent', 'Delta 5xx max %', 'Daily Delta is not promoted when 5xx share reaches this threshold.'],
     ['delta_status_5xx_min_pages', 'Delta 5xx min pages', 'Minimum absolute 5xx pages before the Delta 5xx threshold applies.'],
+    ['server_error_confirmations', 'Independent 5xx confirmations', 'Number of separate Daily Delta runs required to replace a previously available URL.'],
   ];
 
   function newCanary() {
@@ -70,6 +80,8 @@
       const [st, list] = await Promise.all([
         getProjectQualitySettings(projectId),
         getProjectCanaries(projectId),
+        loadServerErrors(0),
+        loadLatestCrawl(),
       ]);
       settings = st;
       canaries = list || [];
@@ -78,6 +90,29 @@
       onerror?.(e.message);
     } finally {
       loading = false;
+    }
+  }
+
+  async function loadLatestCrawl() {
+    try {
+      const result = await getSessionsPaginated(1, 0, { projectId });
+      latestSession = result.sessions?.[0] || null;
+      const pressure = JSON.parse(latestSession?.Config || '{}').PrimaryRequestPressure;
+      originPressure = Array.isArray(pressure) ? pressure : [];
+      latestQuality = latestSession?.quality ? await getSessionQuality(latestSession.ID).catch(() => null) : null;
+    } catch {
+      originPressure = [];
+    }
+  }
+
+  async function loadServerErrors(offset) {
+    serverErrorsUnavailable = false;
+    try {
+      serverErrors = await getCurrentSnapshotServerErrors(projectId, offset);
+      serverErrorOffset = offset;
+    } catch {
+      serverErrors = null;
+      serverErrorsUnavailable = true;
     }
   }
 
@@ -150,7 +185,8 @@
             <span>{label}</span>
             <input
               type="number"
-              min="0"
+              min={field === 'server_error_confirmations' ? 2 : 0}
+              max={field === 'server_error_confirmations' ? 10 : undefined}
               step={field.includes('percent') ? '0.1' : '1'}
               bind:value={settings[field]}
               disabled={!isAdmin}
@@ -172,6 +208,57 @@
           {#if message}<span class="text-sm text-muted">{message}</span>{/if}
         </div>
       {/if}
+    </section>
+
+    <section class="quality-section">
+      <div class="section-head">
+        <div>
+          <div class="eyebrow">Current Snapshot</div>
+          <h2>Server error observations</h2>
+        </div>
+      </div>
+      {#if serverErrors}
+        <p>{serverErrors.pending} pending · {serverErrors.confirmed} confirmed</p>
+        {#each serverErrors.rows as row (row.url)}
+          <div class="canary-row">
+            <div class="canary-url">{row.url}</div>
+            <div class="canary-meta">HTTP {row.status_code} · {row.state} · {row.observation_session_ids.length} runs</div>
+          </div>
+        {/each}
+        {#if serverErrors.pending + serverErrors.confirmed > 25}
+          <div class="form-actions">
+            <button class="btn btn-sm" disabled={serverErrorOffset === 0} onclick={() => loadServerErrors(serverErrorOffset - 25)}>Previous</button>
+            <button class="btn btn-sm" disabled={serverErrorOffset + 25 >= serverErrors.pending + serverErrors.confirmed} onclick={() => loadServerErrors(serverErrorOffset + 25)}>Next</button>
+          </div>
+        {/if}
+      {:else if serverErrorsUnavailable}
+        <p class="text-muted">Server error evidence unavailable.</p>
+      {/if}
+    </section>
+
+    <section class="quality-section">
+      <div class="section-head">
+        <div>
+          <div class="eyebrow">Latest crawl</div>
+          <h2>Origin pressure</h2>
+        </div>
+      </div>
+      {#if latestSession?.quality?.summary}
+        <p>{latestSession.quality.summary}</p>
+      {/if}
+      {#if latestQuality}
+        <div class="canary-meta">
+          Observed 5xx: {latestQuality.metrics?.status_5xx ?? 'not measured'} · Promotion: {latestQuality.promotion_status || (latestQuality.trusted === false ? 'rejected' : 'not applied')}
+        </div>
+      {/if}
+      {#each originPressure as row (row.origin)}
+        <div class="canary-row">
+          <div class="canary-url">{row.origin}</div>
+          <div class="canary-meta">{row.requests} requests · peak {row.peak_in_flight} · wait {row.wait_ms} ms · {row.cooldowns} cooldowns{row.last_cooldown_reason ? ` (${row.last_cooldown_reason})` : ''}</div>
+        </div>
+      {:else}
+        <p class="text-muted">Origin pressure evidence unavailable.</p>
+      {/each}
     </section>
 
     <section class="quality-section">

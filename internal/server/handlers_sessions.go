@@ -554,6 +554,10 @@ func (s *Server) handleStartCrawl(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, err)
 		return
 	}
+	if err := s.applyProjectPrimaryRequestPressureSettings(&req); err != nil {
+		internalError(w, r, err)
+		return
+	}
 
 	sessionID, err := s.manager.StartCrawl(req)
 	if err != nil {

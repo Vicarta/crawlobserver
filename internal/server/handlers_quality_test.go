@@ -179,10 +179,39 @@ func TestEvaluateDeltaPromotionGateBlocksHigh5xxRate(t *testing.T) {
 		PagesCrawled: 100,
 		Config:       `{"Crawler":{"DeltaPlannedPages":100}}`,
 	}
-	metrics := &storage.CrawlQualityMetrics{Status5xx: 10}
+	metrics := &storage.CrawlQualityMetrics{FinalPages: 100, Status5xx: 10}
 	findings := srv.evaluateDeltaPromotionGate(context.Background(), qs, sess, "project-astro", settings, metrics, time.Now())
 	if !hasFinding(findings, "delta_status_5xx_high") {
 		t.Fatalf("expected delta_status_5xx_high, got %#v", findings)
+	}
+}
+
+func TestFinal5xxGateUsesFinalRowsAndFailsClosed(t *testing.T) {
+	session := storage.CrawlSession{ID: "quality", PagesCrawled: 10000}
+	for _, tc := range []struct {
+		name         string
+		count, total uint64
+		threshold    float64
+		minimum      int
+		delta        bool
+		code         string
+	}{
+		{"below share", 5, 101, 5, 5, true, ""},
+		{"equal share", 5, 100, 5, 5, true, "delta_status_5xx_high"},
+		{"incident shape", 68, 188, 5, 5, true, "delta_status_5xx_high"},
+		{"below count in tiny crawl", 1, 2, 5, 5, false, ""},
+		{"full first baseline", 5, 100, 5, 5, false, "full_status_5xx_high"},
+		{"threshold disabled", 100, 100, 0, 5, true, ""},
+		{"missing final rows", 0, 0, 5, 5, false, "status_5xx_metrics_inconsistent"},
+		{"impossible count", 9, 7, 5, 5, true, "status_5xx_metrics_inconsistent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := storage.CrawlQualityMetrics{Status5xx: tc.count, FinalPages: tc.total}
+			findings := final5xxFindings(session, "project", &metrics, tc.threshold, tc.minimum, tc.delta, time.Now())
+			if tc.code == "" && len(findings) != 0 || tc.code != "" && (len(findings) != 1 || !hasFinding(findings, tc.code) || !findings[0].Blocking) {
+				t.Fatalf("unexpected findings: %+v", findings)
+			}
+		})
 	}
 }
 
@@ -1639,7 +1668,14 @@ type qualitySnapshotServerStore struct {
 }
 
 func (m qualityGateMock) CrawlQualityMetrics(context.Context, string, int) (*storage.CrawlQualityMetrics, error) {
-	return m.metrics, nil
+	if m.metrics == nil {
+		return nil, nil
+	}
+	metrics := *m.metrics
+	if metrics.FinalPages == 0 {
+		metrics.FinalPages = metrics.HTMLPages
+	}
+	return &metrics, nil
 }
 
 func (m qualityGateMock) TopPageRankURLs(context.Context, string, int) ([]string, error) {

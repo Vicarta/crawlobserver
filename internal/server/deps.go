@@ -78,6 +78,8 @@ type SitemapRobotsStore interface {
 	GetSitemaps(ctx context.Context, sessionID string) ([]storage.SitemapRow, error)
 	GetSitemapURLs(ctx context.Context, sessionID, sitemapURL string, limit, offset int) ([]storage.SitemapURLRow, error)
 	GetSitemapCoverageURLs(ctx context.Context, sessionID, filter string, limit, offset int) ([]storage.SitemapURLRow, error)
+	GetSitemapAuditSummary(ctx context.Context, sessionID, sessionStatus string) (storage.SitemapAuditSummary, error)
+	ListSitemapAuditRows(ctx context.Context, sessionID, sessionStatus string, filter storage.SitemapAuditFilter) (storage.SitemapAuditRows, error)
 	CountSitemapURLs(ctx context.Context, sessionID string) (int, error)
 }
 

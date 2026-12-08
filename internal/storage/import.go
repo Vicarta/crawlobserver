@@ -68,6 +68,10 @@ func (s *Store) ImportSession(ctx context.Context, r io.Reader) (*CrawlSession, 
 	var robotsBuf []RobotsRow
 	var sitemapBuf []SitemapRow
 	var sitemapURLBuf []SitemapURLRow
+	var sitemapObservationBuf []SitemapObservationRow
+	var sitemapEvidenceBuf []SitemapURLEvidenceRow
+	var sitemapDispositionBuf []SitemapDispositionRow
+	hasSitemapObservation := false
 
 	flushPages := func() error {
 		if len(pageBuf) == 0 {
@@ -87,6 +91,38 @@ func (s *Store) ImportSession(ctx context.Context, r io.Reader) (*CrawlSession, 
 			return fmt.Errorf("inserting links batch: %w", err)
 		}
 		linkBuf = linkBuf[:0]
+		return nil
+	}
+	flushSitemapObservations := func() error {
+		if len(sitemapObservationBuf) == 0 {
+			return nil
+		}
+		for _, observation := range sitemapObservationBuf {
+			if err := s.InsertSitemapObservation(ctx, observation); err != nil {
+				return fmt.Errorf("inserting sitemap observation: %w", err)
+			}
+		}
+		sitemapObservationBuf = sitemapObservationBuf[:0]
+		return nil
+	}
+	flushSitemapEvidence := func() error {
+		if len(sitemapEvidenceBuf) == 0 {
+			return nil
+		}
+		if err := s.InsertSitemapURLEvidence(ctx, sitemapEvidenceBuf); err != nil {
+			return fmt.Errorf("inserting sitemap evidence batch: %w", err)
+		}
+		sitemapEvidenceBuf = sitemapEvidenceBuf[:0]
+		return nil
+	}
+	flushSitemapDispositions := func() error {
+		if len(sitemapDispositionBuf) == 0 {
+			return nil
+		}
+		if err := s.InsertSitemapURLDispositions(ctx, sitemapDispositionBuf); err != nil {
+			return fmt.Errorf("inserting sitemap dispositions batch: %w", err)
+		}
+		sitemapDispositionBuf = sitemapDispositionBuf[:0]
 		return nil
 	}
 
@@ -163,6 +199,43 @@ func (s *Store) ImportSession(ctx context.Context, r io.Reader) (*CrawlSession, 
 				Priority:       su.Priority,
 			})
 
+		case RecordSitemapObservation:
+			var observation exportSitemapObservation
+			if err := json.Unmarshal(rec.Data, &observation); err != nil {
+				return nil, fmt.Errorf("decoding sitemap observation: %w", err)
+			}
+			sitemapObservationBuf = append(sitemapObservationBuf, sitemapObservationFromExport(newID, &observation))
+			hasSitemapObservation = true
+			if len(sitemapObservationBuf) >= 500 {
+				if err := flushSitemapObservations(); err != nil {
+					return nil, err
+				}
+			}
+
+		case RecordSitemapEvidence:
+			var evidence exportSitemapEvidence
+			if err := json.Unmarshal(rec.Data, &evidence); err != nil {
+				return nil, fmt.Errorf("decoding sitemap evidence: %w", err)
+			}
+			sitemapEvidenceBuf = append(sitemapEvidenceBuf, sitemapEvidenceFromExport(newID, &evidence))
+			if len(sitemapEvidenceBuf) >= 1000 {
+				if err := flushSitemapEvidence(); err != nil {
+					return nil, err
+				}
+			}
+
+		case RecordSitemapDisposition:
+			var disposition exportSitemapDisposition
+			if err := json.Unmarshal(rec.Data, &disposition); err != nil {
+				return nil, fmt.Errorf("decoding sitemap disposition: %w", err)
+			}
+			sitemapDispositionBuf = append(sitemapDispositionBuf, sitemapDispositionFromExport(newID, &disposition))
+			if len(sitemapDispositionBuf) >= 1000 {
+				if err := flushSitemapDispositions(); err != nil {
+					return nil, err
+				}
+			}
+
 		case RecordMeta:
 			// ignore duplicate meta lines
 		}
@@ -187,8 +260,78 @@ func (s *Store) ImportSession(ctx context.Context, r io.Reader) (*CrawlSession, 
 	if err := s.InsertSitemapURLs(ctx, sitemapURLBuf); err != nil {
 		return nil, fmt.Errorf("inserting sitemap urls: %w", err)
 	}
+	if !hasSitemapObservation {
+		if err := s.InsertSitemapObservation(ctx, legacyUnknownSitemapObservation(newID, sess.FinishedAt, sess.StartedAt)); err != nil {
+			return nil, fmt.Errorf("inserting legacy unknown sitemap observation: %w", err)
+		}
+	}
+	if err := flushSitemapObservations(); err != nil {
+		return nil, err
+	}
+	if err := flushSitemapEvidence(); err != nil {
+		return nil, err
+	}
+	if err := flushSitemapDispositions(); err != nil {
+		return nil, err
+	}
 
 	return sess, nil
+}
+
+func legacyUnknownSitemapObservation(sessionID string, finishedAt, startedAt time.Time) SitemapObservationRow {
+	fetchedAt := finishedAt
+	if fetchedAt.IsZero() {
+		fetchedAt = startedAt
+	}
+	if fetchedAt.IsZero() {
+		fetchedAt = time.Unix(0, 0).UTC()
+	}
+	return SitemapObservationRow{
+		CrawlSessionID:    sessionID,
+		Trust:             SitemapObservationUnknown,
+		ReasonCode:        "legacy_unknown",
+		FetchedAt:         fetchedAt,
+		PersistenceStatus: "stored",
+		SchemaVersion:     1,
+	}
+}
+
+func sitemapObservationFromExport(sessionID string, observation *exportSitemapObservation) SitemapObservationRow {
+	return SitemapObservationRow{
+		CrawlSessionID: sessionID, SourceSessionID: observation.SourceSessionID,
+		Trust: observation.Trust, ReasonCode: observation.ReasonCode, ReasonDetail: observation.ReasonDetail,
+		ValidEmpty: observation.ValidEmpty, RootSitemapURLs: observation.RootSitemapURLs,
+		AttemptedDocuments: observation.AttemptedDocuments, SucceededDocuments: observation.SucceededDocuments,
+		FailedDocuments: observation.FailedDocuments, ObservedEntries: observation.ObservedEntries,
+		ObservedIdentities: observation.ObservedIdentities, StartedAt: observation.StartedAt,
+		FetchedAt: observation.FetchedAt, FinishedAt: observation.FinishedAt,
+		PersistenceStatus: observation.PersistenceStatus, SchemaVersion: observation.SchemaVersion,
+	}
+}
+
+func sitemapEvidenceFromExport(sessionID string, evidence *exportSitemapEvidence) SitemapURLEvidenceRow {
+	return SitemapURLEvidenceRow{
+		CrawlSessionID: sessionID, SourceSessionID: evidence.SourceSessionID,
+		IdentityKey: evidence.IdentityKey, IdentityKind: evidence.IdentityKind,
+		SourceSitemapURL: evidence.SourceSitemapURL, EntryIndex: evidence.EntryIndex,
+		HasLocElement: evidence.HasLocElement, LexicalLoc: evidence.LexicalLoc,
+		DecodedLoc: evidence.DecodedLoc, ComparisonLoc: evidence.ComparisonLoc,
+		NormalizedURL: evidence.NormalizedURL, NormalizationError: evidence.NormalizationError,
+		MatchProvenance: evidence.MatchProvenance, HasLastModElement: evidence.HasLastModElement,
+		LexicalLastMod: evidence.LexicalLastMod, DecodedLastMod: evidence.DecodedLastMod,
+		ComparisonLastMod: evidence.ComparisonLastMod, LastModClassification: evidence.LastModClassification,
+		ChangeFreq: evidence.ChangeFreq, Priority: evidence.Priority,
+		RecordedAt: evidence.RecordedAt, SchemaVersion: evidence.SchemaVersion,
+	}
+}
+
+func sitemapDispositionFromExport(sessionID string, disposition *exportSitemapDisposition) SitemapDispositionRow {
+	return SitemapDispositionRow{
+		CrawlSessionID: sessionID, IdentityKey: disposition.IdentityKey, Revision: disposition.Revision,
+		State: disposition.State, ReasonCode: disposition.ReasonCode,
+		SourceSessionID: disposition.SourceSessionID, ObservedAt: disposition.ObservedAt,
+		SchemaVersion: disposition.SchemaVersion,
+	}
 }
 
 func pageFromExport(sessionID string, p *exportPage) PageRow {
@@ -232,55 +375,91 @@ func pageFromExport(sessionID string, p *exportPage) PageRow {
 	if schemaTypes == nil {
 		schemaTypes = []string{}
 	}
+	modifiedSource := p.PageModifiedSource
+	if modifiedSource == "" {
+		modifiedSource = "unknown"
+	}
+	modifiedPrecision := p.PageModifiedPrecision
+	if modifiedPrecision == "" {
+		modifiedPrecision = "unknown"
+	}
+	eligibilityState := p.SitemapEligibilityState
+	if eligibilityState == "" {
+		eligibilityState = "unknown"
+	}
+	eligibilityReason := p.SitemapEligibilityReason
+	if eligibilityReason == "" {
+		eligibilityReason = "legacy_unknown"
+	}
+	var outcomeObservedAt time.Time
+	if p.OutcomeObservedAt != nil {
+		outcomeObservedAt = *p.OutcomeObservedAt
+	} else {
+		outcomeObservedAt = p.CrawledAt
+	}
 
 	return PageRow{
-		CrawlSessionID:   sessionID,
-		URL:              p.URL,
-		FinalURL:         p.FinalURL,
-		StatusCode:       p.StatusCode,
-		ContentType:      p.ContentType,
-		Title:            p.Title,
-		TitleLength:      p.TitleLength,
-		Canonical:        p.Canonical,
-		CanonicalIsSelf:  p.CanonicalIsSelf,
-		IsIndexable:      p.IsIndexable,
-		IndexReason:      p.IndexReason,
-		MetaRobots:       p.MetaRobots,
-		MetaDescription:  p.MetaDescription,
-		MetaDescLength:   p.MetaDescLength,
-		MetaKeywords:     p.MetaKeywords,
-		H1:               h1,
-		H2:               h2,
-		H3:               h3,
-		H4:               h4,
-		H5:               h5,
-		H6:               h6,
-		WordCount:        p.WordCount,
-		InternalLinksOut: p.InternalLinksOut,
-		ExternalLinksOut: p.ExternalLinksOut,
-		ImagesCount:      p.ImagesCount,
-		ImagesNoAlt:      p.ImagesNoAlt,
-		Hreflang:         hreflang,
-		Lang:             p.Lang,
-		OGTitle:          p.OGTitle,
-		OGDescription:    p.OGDescription,
-		OGImage:          p.OGImage,
-		SchemaTypes:      schemaTypes,
-		PageCreatedAt:    p.PageCreatedAt,
-		PageModifiedAt:   p.PageModifiedAt,
-		Headers:          headers,
-		RedirectChain:    chain,
-		BodySize:         p.BodySize,
-		FetchDurationMs:  p.FetchDurationMs,
-		ContentEncoding:  p.ContentEncoding,
-		XRobotsTag:       p.XRobotsTag,
-		Error:            p.Error,
-		Depth:            p.Depth,
-		FoundOn:          p.FoundOn,
-		PageRank:         p.PageRank,
-		BodyHTML:         p.BodyHTML,
-		BodyTruncated:    p.BodyTruncated,
-		CrawledAt:        p.CrawledAt,
+		CrawlSessionID:                    sessionID,
+		URL:                               p.URL,
+		FinalURL:                          p.FinalURL,
+		StatusCode:                        p.StatusCode,
+		ContentType:                       p.ContentType,
+		Title:                             p.Title,
+		TitleLength:                       p.TitleLength,
+		Canonical:                         p.Canonical,
+		CanonicalIsSelf:                   p.CanonicalIsSelf,
+		IsIndexable:                       p.IsIndexable,
+		IndexReason:                       p.IndexReason,
+		MetaRobots:                        p.MetaRobots,
+		MetaDescription:                   p.MetaDescription,
+		MetaDescLength:                    p.MetaDescLength,
+		MetaKeywords:                      p.MetaKeywords,
+		H1:                                h1,
+		H2:                                h2,
+		H3:                                h3,
+		H4:                                h4,
+		H5:                                h5,
+		H6:                                h6,
+		WordCount:                         p.WordCount,
+		InternalLinksOut:                  p.InternalLinksOut,
+		ExternalLinksOut:                  p.ExternalLinksOut,
+		ImagesCount:                       p.ImagesCount,
+		ImagesNoAlt:                       p.ImagesNoAlt,
+		Hreflang:                          hreflang,
+		Lang:                              p.Lang,
+		OGTitle:                           p.OGTitle,
+		OGDescription:                     p.OGDescription,
+		OGImage:                           p.OGImage,
+		SchemaTypes:                       schemaTypes,
+		PageCreatedAt:                     p.PageCreatedAt,
+		PageModifiedAt:                    p.PageModifiedAt,
+		PageModifiedSource:                modifiedSource,
+		PageModifiedPrecision:             modifiedPrecision,
+		PageModifiedProvenance:            p.PageModifiedProvenance,
+		SitemapEligibilityState:           eligibilityState,
+		SitemapEligibilityReason:          eligibilityReason,
+		SitemapEligibilitySourceSessionID: p.SitemapEligibilitySourceSessionID,
+		SitemapEligibilityPolicyJSON:      p.SitemapEligibilityPolicyJSON,
+		SitemapEligibilityPolicyHash:      p.SitemapEligibilityPolicyHash,
+		OutcomeSourceSessionID:            p.OutcomeSourceSessionID,
+		SitemapObservationCohortID:        p.SitemapObservationCohortID,
+		OutcomeObservedAt:                 outcomeObservedAt,
+		OutcomeStatusCode:                 p.OutcomeStatusCode,
+		OutcomeFinalStatusCode:            p.OutcomeFinalStatusCode,
+		RequestedURL:                      p.RequestedURL,
+		Headers:                           headers,
+		RedirectChain:                     chain,
+		BodySize:                          p.BodySize,
+		FetchDurationMs:                   p.FetchDurationMs,
+		ContentEncoding:                   p.ContentEncoding,
+		XRobotsTag:                        p.XRobotsTag,
+		Error:                             p.Error,
+		Depth:                             p.Depth,
+		FoundOn:                           p.FoundOn,
+		PageRank:                          p.PageRank,
+		BodyHTML:                          p.BodyHTML,
+		BodyTruncated:                     p.BodyTruncated,
+		CrawledAt:                         p.CrawledAt,
 	}
 }
 

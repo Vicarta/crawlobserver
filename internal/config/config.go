@@ -47,42 +47,97 @@ type TelemetryConfig struct {
 }
 
 type CrawlerConfig struct {
-	Workers               int              `mapstructure:"workers"`
-	Delay                 time.Duration    `mapstructure:"delay"`
-	MaxPages              int              `mapstructure:"max_pages"`
-	DeltaPlannedPages     int              `mapstructure:"delta_planned_pages"`
-	DiscoveryBudget       *int             `mapstructure:"discovery_budget"`
-	DeltaPlan             *DeltaPlanConfig `mapstructure:"delta_plan"`
-	MaxDepth              int              `mapstructure:"max_depth"`
-	Timeout               time.Duration    `mapstructure:"timeout"`
-	UserAgent             string           `mapstructure:"user_agent"`
-	MaxBodySize           int64            `mapstructure:"max_body_size"`
-	RespectRobots         bool             `mapstructure:"respect_robots"`
-	StoreHTML             bool             `mapstructure:"store_html"`
-	StoreLinkPosition     bool             `mapstructure:"store_link_position"`
-	CrawlScope            string           `mapstructure:"crawl_scope"`             // "host" (default), "domain" (eTLD+1), or "subdirectory"
-	AllowPrivateIPs       bool             `mapstructure:"allow_private_ips"`       // allow crawling private/reserved IPs (default: false)
-	TLSProfile            string           `mapstructure:"tls_profile"`             // "", "chrome", "firefox", "edge"
-	SourceIP              string           `mapstructure:"source_ip"`               // local IP to bind outgoing connections
-	ForceIPv4             bool             `mapstructure:"force_ipv4"`              // force IPv4-only DNS and connections
-	MaxConcurrentSessions int              `mapstructure:"max_concurrent_sessions"` // 0 = 20
-	MaxFrontierSize       int              `mapstructure:"max_frontier_size"`       // 0 = 5_000_000
-	MaxWorkers            int              `mapstructure:"max_workers"`             // 0 = 100
-	ExcludePatterns       []string         `mapstructure:"exclude_patterns"`        // URL substrings to exclude from crawl (links still recorded)
-	CheckExternalLinks    *bool            `mapstructure:"check_external_links"`
-	ExternalLinkWorkers   int              `mapstructure:"external_link_workers"`
-	CrawlSitemapOnly      bool             `mapstructure:"crawl_sitemap_only"`
-	FetchSitemaps         *bool            `mapstructure:"fetch_sitemaps"`
-	CheckPageResources    *bool            `mapstructure:"check_page_resources"`
-	ResourceWorkers       int              `mapstructure:"resource_workers"`
-	FollowJSLinks         bool             `mapstructure:"follow_js_links"`
-	SitemapURLs           []string         `json:"sitemap_urls,omitempty" mapstructure:"sitemap_urls"`
-	MeasureCWV            bool             `mapstructure:"measure_cwv"`
-	ExtractorSetID        string           `mapstructure:"extractor_set_id"`
-	Retry                 RetryConfig      `mapstructure:"retry"`
-	JSRender              JSRenderConfig   `mapstructure:"js_render"`
-	Cloudflare            CloudflareConfig `mapstructure:"cloudflare"`
+	Workers                int                          `mapstructure:"workers"`
+	Delay                  time.Duration                `mapstructure:"delay"`
+	PrimaryRequestPressure PrimaryRequestPressureConfig `mapstructure:"primary_request_pressure"`
+	MaxPages               int                          `mapstructure:"max_pages"`
+	DeltaPlannedPages      int                          `mapstructure:"delta_planned_pages"`
+	DiscoveryBudget        *int                         `mapstructure:"discovery_budget"`
+	DeltaPlan              *DeltaPlanConfig             `mapstructure:"delta_plan"`
+	MaxDepth               int                          `mapstructure:"max_depth"`
+	Timeout                time.Duration                `mapstructure:"timeout"`
+	UserAgent              string                       `mapstructure:"user_agent"`
+	MaxBodySize            int64                        `mapstructure:"max_body_size"`
+	RespectRobots          bool                         `mapstructure:"respect_robots"`
+	StoreHTML              bool                         `mapstructure:"store_html"`
+	StoreLinkPosition      bool                         `mapstructure:"store_link_position"`
+	CrawlScope             string                       `mapstructure:"crawl_scope"`             // "host" (default), "domain" (eTLD+1), or "subdirectory"
+	AllowPrivateIPs        bool                         `mapstructure:"allow_private_ips"`       // allow crawling private/reserved IPs (default: false)
+	TLSProfile             string                       `mapstructure:"tls_profile"`             // "", "chrome", "firefox", "edge"
+	SourceIP               string                       `mapstructure:"source_ip"`               // local IP to bind outgoing connections
+	ForceIPv4              bool                         `mapstructure:"force_ipv4"`              // force IPv4-only DNS and connections
+	MaxConcurrentSessions  int                          `mapstructure:"max_concurrent_sessions"` // 0 = 20
+	MaxFrontierSize        int                          `mapstructure:"max_frontier_size"`       // 0 = 5_000_000
+	MaxWorkers             int                          `mapstructure:"max_workers"`             // 0 = 100
+	ExcludePatterns        []string                     `mapstructure:"exclude_patterns"`        // URL substrings to exclude from crawl (links still recorded)
+	CheckExternalLinks     *bool                        `mapstructure:"check_external_links"`
+	ExternalLinkWorkers    int                          `mapstructure:"external_link_workers"`
+	CrawlSitemapOnly       bool                         `mapstructure:"crawl_sitemap_only"`
+	FetchSitemaps          *bool                        `mapstructure:"fetch_sitemaps"`
+	CheckPageResources     *bool                        `mapstructure:"check_page_resources"`
+	ResourceWorkers        int                          `mapstructure:"resource_workers"`
+	FollowJSLinks          bool                         `mapstructure:"follow_js_links"`
+	SitemapURLs            []string                     `json:"sitemap_urls,omitempty" mapstructure:"sitemap_urls"`
+	MeasureCWV             bool                         `mapstructure:"measure_cwv"`
+	ExtractorSetID         string                       `mapstructure:"extractor_set_id"`
+	Retry                  RetryConfig                  `mapstructure:"retry"`
+	JSRender               JSRenderConfig               `mapstructure:"js_render"`
+	Cloudflare             CloudflareConfig             `mapstructure:"cloudflare"`
 }
+
+// PrimaryRequestPressureConfig bounds concurrent primary page fetches per
+// origin and applies bounded cooldowns after repeated 5xx responses/timeouts.
+type PrimaryRequestPressureConfig struct {
+	MaxInFlightPerOrigin int           `mapstructure:"max_in_flight_per_origin"`
+	MinimumStartInterval time.Duration `mapstructure:"minimum_start_interval"`
+	FailureWindow        int           `mapstructure:"failure_window"`
+	FailureTrigger       int           `mapstructure:"failure_trigger"`
+	InitialCooldown      time.Duration `mapstructure:"initial_cooldown"`
+	MaximumCooldown      time.Duration `mapstructure:"maximum_cooldown"`
+	RecoverySuccesses    int           `mapstructure:"recovery_successes"`
+}
+
+// DefaultPrimaryRequestPressureConfig returns conservative settings for
+// primary page requests. The frontier continues to enforce crawler.delay.
+func DefaultPrimaryRequestPressureConfig() PrimaryRequestPressureConfig {
+	return PrimaryRequestPressureConfig{
+		MaxInFlightPerOrigin: 2,
+		MinimumStartInterval: 0,
+		FailureWindow:        20,
+		FailureTrigger:       3,
+		InitialCooldown:      5 * time.Second,
+		MaximumCooldown:      60 * time.Second,
+		RecoverySuccesses:    5,
+	}
+}
+
+// WithDefaults fills omitted fields for callers that construct Config values
+// directly instead of loading them through Viper. A zero start interval is
+// intentionally preserved.
+func (c PrimaryRequestPressureConfig) WithDefaults() PrimaryRequestPressureConfig {
+	d := DefaultPrimaryRequestPressureConfig()
+	if c.MaxInFlightPerOrigin == 0 {
+		c.MaxInFlightPerOrigin = d.MaxInFlightPerOrigin
+	}
+	if c.FailureWindow == 0 {
+		c.FailureWindow = d.FailureWindow
+	}
+	if c.FailureTrigger == 0 {
+		c.FailureTrigger = d.FailureTrigger
+	}
+	if c.InitialCooldown == 0 {
+		c.InitialCooldown = d.InitialCooldown
+	}
+	if c.MaximumCooldown == 0 {
+		c.MaximumCooldown = d.MaximumCooldown
+	}
+	if c.RecoverySuccesses == 0 {
+		c.RecoverySuccesses = d.RecoverySuccesses
+	}
+	return c
+}
+
+const DeltaSourcePendingServerErrors = "pending_server_errors"
 
 type DeltaPlanConfig struct {
 	BaselineSessionID                   string                 `json:"baseline_session_id" mapstructure:"baseline_session_id"`
@@ -140,18 +195,29 @@ type DeltaSitemapSelection struct {
 // plan. A nil SitemapRefresh keeps sessions created before sitemap refresh
 // support backward compatible.
 type DeltaSitemapRefresh struct {
-	Mode                string                    `json:"mode" mapstructure:"mode"`
-	FetchedAt           time.Time                 `json:"fetched_at" mapstructure:"fetched_at"`
-	DeclaredSitemapURLs []string                  `json:"declared_sitemap_urls,omitempty" mapstructure:"declared_sitemap_urls"`
-	FetchedSitemapURLs  []string                  `json:"fetched_sitemap_urls,omitempty" mapstructure:"fetched_sitemap_urls"`
-	FreshURLCount       int                       `json:"fresh_url_count" mapstructure:"fresh_url_count"`
-	RawURLRowCount      int                       `json:"raw_url_row_count,omitempty" mapstructure:"raw_url_row_count"`
-	SnapshotURLCount    int                       `json:"snapshot_url_count" mapstructure:"snapshot_url_count"`
-	AddedCount          int                       `json:"added_count" mapstructure:"added_count"`
-	RemovedCount        int                       `json:"removed_count" mapstructure:"removed_count"`
-	InvalidEntryCount   int                       `json:"invalid_entry_count" mapstructure:"invalid_entry_count"`
-	Warnings            []string                  `json:"warnings,omitempty" mapstructure:"warnings"`
-	RawEvidence         []DeltaSitemapEvidenceRef `json:"raw_evidence,omitempty" mapstructure:"raw_evidence"`
+	Mode                    string                    `json:"mode" mapstructure:"mode"`
+	FetchedAt               time.Time                 `json:"fetched_at" mapstructure:"fetched_at"`
+	StartedAt               time.Time                 `json:"started_at,omitempty" mapstructure:"started_at"`
+	FinishedAt              time.Time                 `json:"finished_at,omitempty" mapstructure:"finished_at"`
+	ObservationTrust        string                    `json:"observation_trust" mapstructure:"observation_trust"`
+	ObservationReasonCode   string                    `json:"observation_reason_code,omitempty" mapstructure:"observation_reason_code"`
+	ObservationReasonDetail string                    `json:"observation_reason_detail,omitempty" mapstructure:"observation_reason_detail"`
+	ValidEmpty              bool                      `json:"valid_empty" mapstructure:"valid_empty"`
+	AttemptedDocuments      int                       `json:"attempted_documents" mapstructure:"attempted_documents"`
+	SucceededDocuments      int                       `json:"succeeded_documents" mapstructure:"succeeded_documents"`
+	FailedDocuments         int                       `json:"failed_documents" mapstructure:"failed_documents"`
+	ObservedEntries         int                       `json:"observed_entries" mapstructure:"observed_entries"`
+	ObservedIdentities      int                       `json:"observed_identities" mapstructure:"observed_identities"`
+	DeclaredSitemapURLs     []string                  `json:"declared_sitemap_urls,omitempty" mapstructure:"declared_sitemap_urls"`
+	FetchedSitemapURLs      []string                  `json:"fetched_sitemap_urls,omitempty" mapstructure:"fetched_sitemap_urls"`
+	FreshURLCount           int                       `json:"fresh_url_count" mapstructure:"fresh_url_count"`
+	RawURLRowCount          int                       `json:"raw_url_row_count,omitempty" mapstructure:"raw_url_row_count"`
+	SnapshotURLCount        int                       `json:"snapshot_url_count" mapstructure:"snapshot_url_count"`
+	AddedCount              int                       `json:"added_count" mapstructure:"added_count"`
+	RemovedCount            int                       `json:"removed_count" mapstructure:"removed_count"`
+	InvalidEntryCount       int                       `json:"invalid_entry_count" mapstructure:"invalid_entry_count"`
+	Warnings                []string                  `json:"warnings,omitempty" mapstructure:"warnings"`
+	RawEvidence             []DeltaSitemapEvidenceRef `json:"raw_evidence,omitempty" mapstructure:"raw_evidence"`
 }
 
 // DeltaSitemapEvidenceLimit bounds plan metadata. Full raw sitemap evidence
@@ -300,6 +366,13 @@ type RetentionConfig struct {
 func SetDefaults() {
 	viper.SetDefault("crawler.workers", 10)
 	viper.SetDefault("crawler.delay", "1s")
+	viper.SetDefault("crawler.primary_request_pressure.max_in_flight_per_origin", 2)
+	viper.SetDefault("crawler.primary_request_pressure.minimum_start_interval", "0s")
+	viper.SetDefault("crawler.primary_request_pressure.failure_window", 20)
+	viper.SetDefault("crawler.primary_request_pressure.failure_trigger", 3)
+	viper.SetDefault("crawler.primary_request_pressure.initial_cooldown", "5s")
+	viper.SetDefault("crawler.primary_request_pressure.maximum_cooldown", "60s")
+	viper.SetDefault("crawler.primary_request_pressure.recovery_successes", 5)
 	viper.SetDefault("crawler.max_pages", 0)
 	viper.SetDefault("crawler.max_depth", 0)
 	viper.SetDefault("crawler.timeout", "30s")
@@ -567,6 +640,28 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Crawler.Delay < 0 {
 		return fmt.Errorf("crawler.delay must be >= 0")
+	}
+	pressure := cfg.Crawler.PrimaryRequestPressure
+	if pressure.MaxInFlightPerOrigin < 1 || pressure.MaxInFlightPerOrigin > 100 {
+		return fmt.Errorf("crawler.primary_request_pressure.max_in_flight_per_origin must be 1-100")
+	}
+	if pressure.MinimumStartInterval < 0 || pressure.MinimumStartInterval > time.Minute {
+		return fmt.Errorf("crawler.primary_request_pressure.minimum_start_interval must be between 0 and 1m")
+	}
+	if pressure.FailureWindow < 1 || pressure.FailureWindow > 10000 {
+		return fmt.Errorf("crawler.primary_request_pressure.failure_window must be 1-10000")
+	}
+	if pressure.FailureTrigger < 1 || pressure.FailureTrigger > pressure.FailureWindow {
+		return fmt.Errorf("crawler.primary_request_pressure.failure_trigger must be between 1 and failure_window")
+	}
+	if pressure.InitialCooldown <= 0 || pressure.InitialCooldown > 10*time.Minute {
+		return fmt.Errorf("crawler.primary_request_pressure.initial_cooldown must be > 0 and <= 10m")
+	}
+	if pressure.MaximumCooldown < pressure.InitialCooldown || pressure.MaximumCooldown > 10*time.Minute {
+		return fmt.Errorf("crawler.primary_request_pressure.maximum_cooldown must be >= initial_cooldown and <= 10m")
+	}
+	if pressure.RecoverySuccesses < 1 || pressure.RecoverySuccesses > 10000 {
+		return fmt.Errorf("crawler.primary_request_pressure.recovery_successes must be 1-10000")
 	}
 	if cfg.Crawler.Timeout <= 0 {
 		return fmt.Errorf("crawler.timeout must be > 0")

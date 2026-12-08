@@ -33,6 +33,20 @@ CREATE TABLE IF NOT EXISTS crawlobserver.pages (
     h6 Array(String),
     page_created_at Nullable(DateTime64(3, 'UTC')),
     page_modified_at Nullable(DateTime64(3, 'UTC')),
+    page_modified_source LowCardinality(String) DEFAULT 'unknown',
+    page_modified_precision LowCardinality(String) DEFAULT 'unknown',
+    page_modified_provenance String DEFAULT '',
+    sitemap_eligibility_state LowCardinality(String) DEFAULT 'unknown',
+    sitemap_eligibility_reason LowCardinality(String) DEFAULT 'legacy_unknown',
+    sitemap_eligibility_source_session_id String DEFAULT '',
+    sitemap_eligibility_policy_json String DEFAULT '',
+    sitemap_eligibility_policy_hash String DEFAULT '',
+    outcome_source_session_id String DEFAULT '',
+    sitemap_observation_cohort_id String DEFAULT '',
+    outcome_observed_at DateTime64(3, 'UTC') DEFAULT toDateTime64('1970-01-01 00:00:00', 3, 'UTC'),
+    outcome_status_code UInt16 DEFAULT 0,
+    outcome_final_status_code UInt16 DEFAULT 0,
+    requested_url String DEFAULT '',
     headers Map(String, String),
     redirect_chain Array(Tuple(url String, status_code UInt16)),
     body_size UInt64,
@@ -260,3 +274,65 @@ CREATE TABLE IF NOT EXISTS crawlobserver.crawl_quality_action_events (
 ) ENGINE = MergeTree()
 PARTITION BY session_id
 ORDER BY (session_id, occurred_at, action_id);
+
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_observations (
+    crawl_session_id UUID,
+    source_session_id String DEFAULT '',
+    trust LowCardinality(String) DEFAULT 'unknown',
+    reason_code String DEFAULT 'legacy_unknown',
+    reason_detail String DEFAULT '',
+    valid_empty Bool DEFAULT false,
+    root_sitemap_urls Array(String) DEFAULT [],
+    attempted_documents UInt32 DEFAULT 0,
+    succeeded_documents UInt32 DEFAULT 0,
+    failed_documents UInt32 DEFAULT 0,
+    observed_entries UInt64 DEFAULT 0,
+    observed_identities UInt64 DEFAULT 0,
+    started_at Nullable(DateTime64(3, 'UTC')),
+    fetched_at DateTime64(3, 'UTC'),
+    finished_at Nullable(DateTime64(3, 'UTC')),
+    persistence_status LowCardinality(String) DEFAULT '',
+    schema_version UInt16 DEFAULT 1
+) ENGINE = ReplacingMergeTree(fetched_at)
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id);
+
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_url_evidence (
+    crawl_session_id UUID,
+    source_session_id String DEFAULT '',
+    identity_key String,
+    identity_kind LowCardinality(String),
+    source_sitemap_url String,
+    entry_index UInt32,
+    has_loc_element Bool,
+    lexical_loc String CODEC(ZSTD(3)),
+    decoded_loc String CODEC(ZSTD(3)),
+    comparison_loc String,
+    normalized_url String,
+    normalization_error String,
+    match_provenance LowCardinality(String),
+    has_lastmod_element Bool,
+    lexical_lastmod String,
+    decoded_lastmod String,
+    comparison_lastmod String,
+    lastmod_classification LowCardinality(String),
+    changefreq String,
+    priority String,
+    recorded_at DateTime64(3, 'UTC'),
+    schema_version UInt16 DEFAULT 1
+) ENGINE = MergeTree()
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id, identity_key, source_sitemap_url, entry_index);
+
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_url_dispositions (
+    crawl_session_id UUID,
+    identity_key String,
+    revision UInt32,
+    state LowCardinality(String),
+    reason_code String,
+    source_session_id String,
+    observed_at DateTime64(3, 'UTC'),
+    schema_version UInt16 DEFAULT 1
+) ENGINE = ReplacingMergeTree(observed_at)
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id, identity_key, revision);

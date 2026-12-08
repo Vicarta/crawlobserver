@@ -23,11 +23,13 @@ const (
 )
 
 type deltaSitemapRefreshResult struct {
-	Refresh        *config.DeltaSitemapRefresh
-	Candidates     []string
-	SitemapRows    []storage.SitemapRow
-	SitemapURLRows []storage.SitemapURLRow
-	robots         *fetcher.RobotsCache
+	Refresh         *config.DeltaSitemapRefresh
+	Candidates      []string
+	SitemapRows     []storage.SitemapRow
+	SitemapURLRows  []storage.SitemapURLRow
+	SitemapAudit    *storage.SitemapObservationRow
+	SitemapEvidence []storage.SitemapURLEvidenceRow
+	robots          *fetcher.RobotsCache
 }
 
 // refreshDeltaSitemap obtains one complete sitemap observation before a Delta
@@ -61,7 +63,13 @@ func (s *Server) refreshDeltaSitemap(ctx context.Context, baseline *storage.Craw
 		roots = stableUniqueURLs(robots.SitemapFallbackURLs())
 	}
 	if len(roots) == 0 {
-		result, err := s.deltaSitemapRefreshFailure(ctx, baseline.ID, baselineURLs, settings, time.Now().UTC(), "no declared or conventional sitemap URLs were available")
+		now := time.Now().UTC()
+		observation := fetcher.SitemapObservation{
+			StartedAt: now, FetchedAt: now, FinishedAt: now,
+			Trust:   fetcher.SitemapTrustUnavailable,
+			Failure: &fetcher.SitemapFailure{Kind: fetcher.SitemapFailureNoRoots, Message: "no declared or conventional sitemap URLs were available"},
+		}
+		result, err := s.deltaSitemapRefreshFailureWithObservation(ctx, baseline.ID, baselineURLs, settings, roots, observation, "no declared or conventional sitemap URLs were available")
 		if result != nil {
 			result.robots = robots
 		}
@@ -71,7 +79,7 @@ func (s *Server) refreshDeltaSitemap(ctx context.Context, baseline *storage.Craw
 	client := fetcher.New(crawlerCfg.UserAgent, crawlerCfg.Timeout, crawlerCfg.MaxBodySize, dialOpts, fetcher.TLSProfile(crawlerCfg.TLSProfile)).Client()
 	observation := fetcher.ObserveSitemaps(ctx, client, crawlerCfg.UserAgent, roots)
 	if !observation.Complete {
-		result, err := s.deltaSitemapRefreshFailure(ctx, baseline.ID, baselineURLs, settings, observation.FetchedAt, sitemapObservationWarning(observation))
+		result, err := s.deltaSitemapRefreshFailureWithObservation(ctx, baseline.ID, baselineURLs, settings, roots, observation, sitemapObservationWarning(observation))
 		if result != nil {
 			result.robots = robots
 		}
@@ -83,11 +91,25 @@ func (s *Server) refreshDeltaSitemap(ctx context.Context, baseline *storage.Craw
 		Refresh: &config.DeltaSitemapRefresh{
 			Mode:                deltaSitemapRefreshFresh,
 			FetchedAt:           observation.FetchedAt,
+			StartedAt:           observation.StartedAt,
+			FinishedAt:          observation.FinishedAt,
+			ObservationTrust:    string(storage.SitemapObservationComplete),
+			ValidEmpty:          observation.ValidEmpty,
+			AttemptedDocuments:  len(observation.AttemptedURLs),
 			DeclaredSitemapURLs: append([]string(nil), roots...),
 			FetchedSitemapURLs:  append([]string(nil), observation.AttemptedURLs...),
 			SnapshotURLCount:    len(uniqueNormalizedDeltaURLs(baselineURLs, settings)),
 		},
 	}
+	audit, evidence := storage.SitemapAuditFromObservation("", roots, observation)
+	result.SitemapAudit = &audit
+	result.SitemapEvidence = evidence
+	result.Refresh.ObservationReasonCode = audit.ReasonCode
+	result.Refresh.ObservationReasonDetail = audit.ReasonDetail
+	result.Refresh.SucceededDocuments = int(audit.SucceededDocuments)
+	result.Refresh.FailedDocuments = int(audit.FailedDocuments)
+	result.Refresh.ObservedEntries = int(audit.ObservedEntries)
+	result.Refresh.ObservedIdentities = int(audit.ObservedIdentities)
 
 	freshSet := make(map[string]struct{})
 	for _, entry := range observation.Entries {
@@ -125,6 +147,7 @@ func (s *Server) refreshDeltaSitemap(ctx context.Context, baseline *storage.Craw
 			freshSet[normalized] = struct{}{}
 		}
 	}
+	result.SitemapAudit.ObservedEntries = uint64(len(result.SitemapURLRows))
 	result.Candidates = sortedSet(freshSet)
 	result.Refresh.FreshURLCount = len(result.Candidates)
 	result.Refresh.RawURLRowCount = len(result.SitemapURLRows)
@@ -138,22 +161,84 @@ func (s *Server) deltaSitemapRefreshFailure(ctx context.Context, baselineID stri
 	if fetchedAt.IsZero() {
 		fetchedAt = time.Now().UTC()
 	}
-	refresh := &config.DeltaSitemapRefresh{
-		Mode:             deltaSitemapRefreshSkipped,
-		FetchedAt:        fetchedAt,
-		SnapshotURLCount: len(uniqueNormalizedDeltaURLs(baselineURLs, settings)),
-		Warnings:         []string{warning},
+	observation := fetcher.SitemapObservation{
+		StartedAt: fetchedAt, FetchedAt: fetchedAt, FinishedAt: fetchedAt,
+		Trust:   fetcher.SitemapTrustUnavailable,
+		Failure: &fetcher.SitemapFailure{Kind: fetcher.SitemapFailureRequest, Message: warning},
 	}
+	return s.deltaSitemapRefreshFailureWithObservation(ctx, baselineID, baselineURLs, settings, nil, observation, warning)
+}
+
+func (s *Server) deltaSitemapRefreshFailureWithObservation(ctx context.Context, baselineID string, baselineURLs []string, settings *apikeys.ProjectDeltaSettings, roots []string, observation fetcher.SitemapObservation, warning string) (*deltaSitemapRefreshResult, error) {
+	if observation.FetchedAt.IsZero() {
+		observation.FetchedAt = time.Now().UTC()
+	}
+	audit, evidence := storage.SitemapAuditFromObservation("", roots, observation)
+	refresh := &config.DeltaSitemapRefresh{
+		Mode:                    deltaSitemapRefreshSkipped,
+		FetchedAt:               observation.FetchedAt,
+		StartedAt:               observation.StartedAt,
+		FinishedAt:              observation.FinishedAt,
+		ObservationTrust:        string(audit.Trust),
+		ObservationReasonCode:   audit.ReasonCode,
+		ObservationReasonDetail: audit.ReasonDetail,
+		ValidEmpty:              observation.ValidEmpty,
+		AttemptedDocuments:      int(audit.AttemptedDocuments),
+		SucceededDocuments:      int(audit.SucceededDocuments),
+		FailedDocuments:         int(audit.FailedDocuments),
+		ObservedEntries:         int(audit.ObservedEntries),
+		ObservedIdentities:      int(audit.ObservedIdentities),
+		DeclaredSitemapURLs:     append([]string(nil), roots...),
+		FetchedSitemapURLs:      append([]string(nil), observation.AttemptedURLs...),
+		SnapshotURLCount:        len(uniqueNormalizedDeltaURLs(baselineURLs, settings)),
+		Warnings:                []string{warning},
+	}
+	auditRows, auditURLs := deltaSitemapRowsFromObservation(observation)
+	refresh.RawURLRowCount = len(auditURLs)
+	for _, row := range auditURLs {
+		if _, err := normalizeDeltaURL(row.Loc, settings); err != nil {
+			refresh.InvalidEntryCount++
+		}
+		if len(refresh.RawEvidence) < config.DeltaSitemapEvidenceLimit {
+			refresh.RawEvidence = append(refresh.RawEvidence, config.DeltaSitemapEvidenceRef{
+				SitemapURL: row.SitemapURL, RawLoc: row.Loc,
+			})
+		}
+	}
+	result := &deltaSitemapRefreshResult{Refresh: refresh, SitemapRows: auditRows, SitemapURLRows: auditURLs, SitemapAudit: &audit, SitemapEvidence: evidence}
 	if settings.SitemapRefreshFailureMode != apikeys.SitemapRefreshFailureModeSnapshotFallback {
-		return &deltaSitemapRefreshResult{Refresh: refresh}, nil
+		return result, nil
 	}
 	fallback, err := s.store.DeltaSitemapCandidateURLs(ctx, baselineID, max(deltaSitemapComparisonLimit, len(baselineURLs)))
 	if err != nil {
 		return nil, fmt.Errorf("loading explicit snapshot sitemap fallback: %w", err)
 	}
 	refresh.Mode = deltaSitemapRefreshSnapshotFallback
+	audit.ReasonCode = "snapshot_fallback"
 	refresh.Warnings = append(refresh.Warnings, "Using explicit snapshot fallback; this sitemap input is not fresh.")
-	return &deltaSitemapRefreshResult{Refresh: refresh, Candidates: fallback}, nil
+	result.Candidates = fallback
+	return result, nil
+}
+
+func deltaSitemapRowsFromObservation(observation fetcher.SitemapObservation) ([]storage.SitemapRow, []storage.SitemapURLRow) {
+	rows := make([]storage.SitemapRow, 0, len(observation.Entries))
+	urls := make([]storage.SitemapURLRow, 0, observation.URLCount)
+	for _, entry := range observation.Entries {
+		rows = append(rows, storage.SitemapRow{
+			URL: entry.URL, Type: entry.Type, URLCount: uint32(len(entry.URLs)),
+			ParentURL: entry.ParentURL, StatusCode: uint16(entry.StatusCode), FetchedAt: observation.FetchedAt,
+		})
+		for _, item := range entry.URLs {
+			rawLoc := item.RawLoc
+			if rawLoc == "" {
+				rawLoc = item.Loc
+			}
+			urls = append(urls, storage.SitemapURLRow{
+				SitemapURL: entry.URL, Loc: rawLoc, LastMod: item.LastMod, ChangeFreq: item.ChangeFreq, Priority: item.Priority,
+			})
+		}
+	}
+	return rows, urls
 }
 
 func (s *Server) deltaCrawlerConfig(baseline *storage.CrawlSession) config.CrawlerConfig {
@@ -338,4 +423,21 @@ func copySitemapRows(rows []storage.SitemapRow) []storage.SitemapRow {
 
 func copySitemapURLRows(rows []storage.SitemapURLRow) []storage.SitemapURLRow {
 	return append([]storage.SitemapURLRow(nil), rows...)
+}
+
+func copySitemapAudit(row *storage.SitemapObservationRow) *storage.SitemapObservationRow {
+	if row == nil {
+		return nil
+	}
+	clone := *row
+	clone.RootSitemapURLs = append([]string(nil), row.RootSitemapURLs...)
+	if row.StartedAt != nil {
+		startedAt := *row.StartedAt
+		clone.StartedAt = &startedAt
+	}
+	if row.FinishedAt != nil {
+		finishedAt := *row.FinishedAt
+		clone.FinishedAt = &finishedAt
+	}
+	return &clone
 }

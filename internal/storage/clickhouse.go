@@ -21,6 +21,30 @@ func (s *Store) Conn() driver.Conn {
 
 // NewStore creates a new ClickHouse store.
 func NewStore(host string, port int, database, username, password string) (*Store, error) {
+	return newStore(host, port, database, username, password, clickhouse.Settings{
+		"max_execution_time":                 60,
+		"max_memory_usage":                   4000000000, // 4GB per query
+		"max_bytes_before_external_group_by": 500000000,  // 500MB, then spill to disk
+		"max_bytes_before_external_sort":     500000000,  // 500MB, then spill to disk
+		"join_algorithm":                     "auto",     // auto-select hash or partial_merge based on memory
+	})
+}
+
+// NewReadOnlyStore opens a ClickHouse connection for bounded audit queries.
+// Its connection-level settings prevent writes and cap query resource use.
+func NewReadOnlyStore(host string, port int, database, username, password string) (*Store, error) {
+	return newStore(host, port, database, username, password, clickhouse.Settings{
+		"readonly":           1,
+		"max_execution_time": 30,
+		"max_memory_usage":   1073741824,
+		"max_rows_to_read":   5000000,
+		"max_bytes_to_read":  1073741824,
+		"max_result_rows":    100000,
+		"max_result_bytes":   67108864,
+	})
+}
+
+func newStore(host string, port int, database, username, password string, settings clickhouse.Settings) (*Store, error) {
 	conn, err := clickhouse.Open(&clickhouse.Options{
 		Addr: []string{fmt.Sprintf("%s:%d", host, port)},
 		Auth: clickhouse.Auth{
@@ -28,13 +52,7 @@ func NewStore(host string, port int, database, username, password string) (*Stor
 			Username: username,
 			Password: password,
 		},
-		Settings: clickhouse.Settings{
-			"max_execution_time":                 60,
-			"max_memory_usage":                   4000000000, // 4GB per query
-			"max_bytes_before_external_group_by": 500000000,  // 500MB, then spill to disk
-			"max_bytes_before_external_sort":     500000000,  // 500MB, then spill to disk
-			"join_algorithm":                     "auto",     // auto-select hash or partial_merge based on memory
-		},
+		Settings:    settings,
 		DialTimeout: 10 * time.Second,
 	})
 	if err != nil {

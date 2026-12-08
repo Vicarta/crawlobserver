@@ -83,6 +83,11 @@ const snapshotPageColumns = `crawl_session_id, url, final_url, status_code, cont
 	lang, og_title, og_description, og_image, schema_types,
 	structured_data_status, structured_data_formats, structured_data_types, structured_data_report,
 	page_created_at, page_modified_at,
+	page_modified_source, page_modified_precision, page_modified_provenance,
+	sitemap_eligibility_state, sitemap_eligibility_reason, sitemap_eligibility_source_session_id,
+	sitemap_eligibility_policy_json, sitemap_eligibility_policy_hash,
+	outcome_source_session_id, sitemap_observation_cohort_id, outcome_observed_at,
+	outcome_status_code, outcome_final_status_code, requested_url,
 	headers, redirect_chain, body_size, fetch_duration_ms,
 	content_encoding, x_robots_tag,
 	error, depth, found_on, pagerank, pagerank_revision, content_hash, body_html, body_truncated, crawled_at,
@@ -109,6 +114,11 @@ const snapshotPageSelectColumns = `url, final_url, status_code, content_type,
 	lang, og_title, og_description, og_image, schema_types,
 	structured_data_status, structured_data_formats, structured_data_types, structured_data_report,
 	page_created_at, page_modified_at,
+	page_modified_source, page_modified_precision, page_modified_provenance,
+	sitemap_eligibility_state, sitemap_eligibility_reason, sitemap_eligibility_source_session_id,
+	sitemap_eligibility_policy_json, sitemap_eligibility_policy_hash,
+	outcome_source_session_id, sitemap_observation_cohort_id, outcome_observed_at,
+	outcome_status_code, outcome_final_status_code, requested_url,
 	headers, redirect_chain, body_size, fetch_duration_ms,
 	content_encoding, x_robots_tag,
 	error, depth, found_on, pagerank, pagerank_revision, content_hash, body_html, body_truncated, crawled_at,
@@ -561,62 +571,84 @@ func (s *Store) PromoteDeltaToCurrentSnapshot(ctx context.Context, projectID, de
 		return nil, err
 	}
 	if currentSnapshotBindingMatches(*snap, binding) {
-		if currentSnapshotNeedsFoldCleanup(*snap) {
-			if err := s.completeFoldedSnapshotCleanup(ctx, *snap); err != nil {
-				return nil, err
-			}
-		}
-		if err := s.cleanupSupersededDeltaPlanPredecessor(ctx, *snap); err != nil {
-			return nil, err
-		}
+		s.cleanupCommittedDeltaSnapshot(ctx, *snap, deltaSessionID, maxDeltas)
 		return snap, nil
 	}
-	// This is deliberately before every materialized mutation. An idempotent
-	// retry returns above before comparing against the snapshot revision it has
-	// already advanced.
-	publishSitemaps, err := s.deltaSitemapPublicationPreflight(ctx, snap, deltaSessionID)
-	if err != nil {
-		return snap, err
-	}
-
-	// A fold clears content markers, but an equal durable watermark still proves
-	// the delta content is already present. Re-evaluation may update only the
-	// immutable binding and must never overlay the pages a second time.
+	// The committed watermark proves content has been applied. A marker alone
+	// is not proof: a prior attempt may have prepared it before publication.
 	alreadyApplied := compareSnapshotSource(delta.StartedAt, delta.ID, snap.ContentWatermarkStartedAt, snap.ContentWatermarkSessionID) == 0
+	oldCurrentID := snap.CurrentSessionID
+	candidate := *snap
 	if !alreadyApplied {
-		var err error
-		alreadyApplied, err = s.isCurrentSnapshotDeltaApplied(ctx, projectID, deltaSessionID)
+		publishSitemaps, err := s.deltaSitemapPublicationPreflight(ctx, snap, deltaSessionID)
+		if err != nil {
+			return snap, err
+		}
+		// Under the project promotion lock this ID names only uncommitted work
+		// for the same predecessor and Delta. A restarted app can reclaim it.
+		candidate.CurrentSessionID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("delta-snapshot:%s:%d:%s", projectID, snap.SnapshotRevision, deltaSessionID))).String()
+		if err := s.deleteSyntheticSnapshotSessionChecked(ctx, candidate.CurrentSessionID); err != nil {
+			return nil, fmt.Errorf("reclaiming incomplete current snapshot candidate: %w", err)
+		}
+		if err := s.copySessionForSnapshot(ctx, oldCurrentID, candidate.CurrentSessionID, CurrentSnapshotLabel, time.Now().UTC()); err != nil {
+			s.deleteSyntheticSnapshotSession(ctx, candidate.CurrentSessionID)
+			return nil, err
+		}
+		published := false
+		defer func() {
+			if !published {
+				// Publication may have had an ambiguous transport result. Keep
+				// the candidate unless a fresh read proves it is not current.
+				if current, err := s.GetProjectCurrentSnapshot(context.WithoutCancel(ctx), projectID); err == nil && current.CurrentSessionID != candidate.CurrentSessionID {
+					s.deleteSyntheticSnapshotSession(context.WithoutCancel(ctx), candidate.CurrentSessionID)
+				}
+			}
+		}()
+		required := binding.ServerErrorConfirmations
+		if required == 0 {
+			required = 2
+		}
+		protected, err := s.prepareSnapshotServerErrors(ctx, oldCurrentID, candidate.CurrentSessionID, delta, required)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if !alreadyApplied {
-		if err := s.overlayDeltaPages(ctx, snap.CurrentSessionID, deltaSessionID); err != nil {
+		if err := s.overlayDeltaPages(ctx, candidate.CurrentSessionID, deltaSessionID, protected...); err != nil {
 			return nil, err
 		}
-		if err := s.overlayDeltaLinks(ctx, snap.CurrentSessionID, deltaSessionID); err != nil {
+		if err := s.overlayDeltaLinks(ctx, candidate.CurrentSessionID, deltaSessionID, protected...); err != nil {
 			return nil, err
 		}
-		if err := s.ComputePageRankWithOptions(ctx, snap.CurrentSessionID, opts); err != nil {
+		if err := s.ComputePageRankWithOptions(ctx, candidate.CurrentSessionID, opts); err != nil {
 			return nil, err
 		}
 		if publishSitemaps {
-			if err := s.replaceCurrentSnapshotSitemaps(ctx, snap.CurrentSessionID, deltaSessionID); err != nil {
+			if err := s.replaceCurrentSnapshotSitemaps(ctx, candidate.CurrentSessionID, deltaSessionID); err != nil {
 				return nil, fmt.Errorf("replacing current snapshot sitemap membership: %w", err)
 			}
-			applog.Infof("storage", "promoted fresh sitemap membership from delta %s into current snapshot %s", deltaSessionID, snap.CurrentSessionID)
+			if err := s.ReplaceSnapshotSitemapAudit(ctx, deltaSessionID, candidate.CurrentSessionID); err != nil {
+				return nil, fmt.Errorf("replacing current snapshot sitemap evidence: %w", err)
+			}
 		}
-
-		if err := s.conn.Exec(ctx, `
-			INSERT INTO crawlobserver.project_current_snapshot_deltas
-				(project_id, delta_session_id, current_session_id, applied_at)
-			VALUES (?, toUUID(?), toUUID(?), ?)`,
-			projectID, deltaSessionID, snap.CurrentSessionID, time.Now().UTC(),
-		); err != nil {
-			return nil, fmt.Errorf("recording current snapshot delta content stage: %w", err)
+		candidate.DeltaCount = min(candidate.DeltaCount+1, uint32(maxDeltas))
+		if err := s.recordPreparedDeltaSnapshot(ctx, *snap, candidate, deltaSessionID, binding.PromotionID); err != nil {
+			return nil, fmt.Errorf("recording prepared current snapshot: %w", err)
 		}
+		result, err := s.finalizeCurrentSnapshotDelta(ctx, candidate, oldCurrentID, deltaSessionID, foldIntervalDays, binding)
+		if err != nil {
+			return nil, err
+		}
+		published = true
+		if publishSitemaps {
+			applog.Infof("storage", "promoted fresh sitemap membership from delta %s into current snapshot %s", deltaSessionID, result.CurrentSessionID)
+		}
+		s.cleanupCommittedDeltaSnapshot(ctx, *result, deltaSessionID, maxDeltas)
+		return result, nil
 	}
-	return s.finalizeCurrentSnapshotDelta(ctx, *snap, deltaSessionID, maxDeltas, foldIntervalDays, binding)
+	result, err := s.finalizeCurrentSnapshotDelta(ctx, candidate, oldCurrentID, deltaSessionID, foldIntervalDays, binding)
+	if err == nil {
+		s.cleanupCommittedDeltaSnapshot(ctx, *result, deltaSessionID, maxDeltas)
+	}
+	return result, err
 }
 
 // deltaSitemapPublicationPreflight accepts publication only for a new
@@ -668,7 +700,7 @@ func isSupportedDeltaSitemapSelectorRevision(value string) bool {
 	return value == deltaSitemapSelectorRevisionV1 || value == deltaSitemapSelectorRevisionV2 || value == deltaSitemapSelectorRevisionV3
 }
 
-func (s *Store) finalizeCurrentSnapshotDelta(ctx context.Context, snap ProjectCurrentSnapshot, deltaSessionID string, maxDeltas, foldIntervalDays int, binding CrawlQualityPromotionEvent) (*ProjectCurrentSnapshot, error) {
+func (s *Store) finalizeCurrentSnapshotDelta(ctx context.Context, snap ProjectCurrentSnapshot, expectedCurrentID, deltaSessionID string, foldIntervalDays int, binding CrawlQualityPromotionEvent) (*ProjectCurrentSnapshot, error) {
 	projectID := snap.ProjectID
 	delta, err := s.GetSession(ctx, deltaSessionID)
 	if err != nil {
@@ -678,39 +710,50 @@ func (s *Store) finalizeCurrentSnapshotDelta(ctx context.Context, snap ProjectCu
 	lastDeltaID := deltaSessionID
 	baselineID := snap.BaselineSessionID
 	baselineCreatedAt := snap.BaselineCreatedAt
-	folded := !baselineCreatedAt.IsZero() && !now.Before(baselineCreatedAt.AddDate(0, 0, foldIntervalDays))
+	newContent := snap.CurrentSessionID != expectedCurrentID
+	if !newContent {
+		lastDeltaID = snap.LastDeltaSessionID
+	}
+	folded := newContent && !baselineCreatedAt.IsZero() && !now.Before(baselineCreatedAt.AddDate(0, 0, foldIntervalDays))
+	published := false
 	if folded {
-		newBaselineID := uuid.New().String()
+		newBaselineID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("delta-fold:"+snap.CurrentSessionID)).String()
+		if err := s.deleteSyntheticSnapshotSessionChecked(ctx, newBaselineID); err != nil {
+			return nil, fmt.Errorf("reclaiming incomplete folded baseline: %w", err)
+		}
+		defer func() {
+			if !published {
+				if current, err := s.GetProjectCurrentSnapshot(context.WithoutCancel(ctx), projectID); err == nil && current.BaselineSessionID != newBaselineID {
+					s.deleteSyntheticSnapshotSession(context.WithoutCancel(ctx), newBaselineID)
+				}
+			}
+		}()
 		if err := s.copySessionForSnapshot(ctx, snap.CurrentSessionID, newBaselineID, CurrentBaselineSnapshotLabel, now); err != nil {
 			return nil, err
 		}
 		baselineID = newBaselineID
 		baselineCreatedAt = now
 		lastDeltaID = ""
-	} else if err := s.trimProjectCurrentSnapshotDeltas(ctx, projectID, maxDeltas); err != nil {
-		return nil, err
 	}
-
-	deltaCount, err := s.countProjectCurrentSnapshotDeltas(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
+	deltaCount := snap.DeltaCount
 	if folded {
 		deltaCount = 0
 	}
-	pages, err := s.CountPages(ctx, snap.CurrentSessionID)
-	if err != nil {
-		return nil, err
-	}
-	currentSession, err := s.GetSession(ctx, snap.CurrentSessionID)
-	if err != nil {
-		return nil, err
-	}
-	currentSession.PagesCrawled = pages
-	currentSession.FinishedAt = now
-	currentSession.Status = "completed"
-	if err := s.InsertSession(ctx, currentSession); err != nil {
-		return nil, err
+	if newContent {
+		pages, err := s.CountPages(ctx, snap.CurrentSessionID)
+		if err != nil {
+			return nil, err
+		}
+		currentSession, err := s.GetSession(ctx, snap.CurrentSessionID)
+		if err != nil {
+			return nil, err
+		}
+		currentSession.PagesCrawled = pages
+		currentSession.FinishedAt = now
+		currentSession.Status = "completed"
+		if err := s.InsertSession(ctx, currentSession); err != nil {
+			return nil, err
+		}
 	}
 
 	updated := ProjectCurrentSnapshot{
@@ -736,21 +779,75 @@ func (s *Store) finalizeCurrentSnapshotDelta(ctx context.Context, snap ProjectCu
 	if err := s.validateCurrentSnapshotBinding(ctx, projectID, deltaSessionID, binding); err != nil {
 		return nil, err
 	}
+	current, err := s.GetProjectCurrentSnapshot(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if current.CurrentSessionID != expectedCurrentID || current.SnapshotRevision != snap.SnapshotRevision {
+		return nil, fmt.Errorf("%w: current snapshot advanced during candidate build", ErrCurrentSnapshotBindingConflict)
+	}
 	if err := s.upsertProjectCurrentSnapshot(ctx, &updated); err != nil {
-		return nil, err
-	}
-	if err := s.verifyProjectCurrentSnapshotBinding(ctx, updated); err != nil {
-		return nil, err
-	}
-	if err := s.cleanupSupersededDeltaPlanPredecessor(ctx, updated); err != nil {
-		return nil, err
-	}
-	if folded {
-		if err := s.completeFoldedSnapshotCleanup(ctx, updated); err != nil {
+		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if verified, readErr := s.GetProjectCurrentSnapshot(reconcileCtx, projectID); readErr != nil || verified.CurrentSessionID != updated.CurrentSessionID || !currentSnapshotBindingMatches(*verified, binding) {
 			return nil, err
 		}
 	}
+	published = true
 	return &updated, nil
+}
+
+func (s *Store) cleanupCommittedDeltaSnapshot(ctx context.Context, snap ProjectCurrentSnapshot, deltaSessionID string, maxDeltas int) {
+	if currentSnapshotNeedsFoldCleanup(snap) {
+		if err := s.completeFoldedSnapshotCleanup(ctx, snap); err != nil {
+			applog.Warnf("storage", "cleaning committed folded snapshot %s: %v", snap.CurrentSessionID, err)
+		}
+	} else if err := s.conn.Exec(ctx, `INSERT INTO crawlobserver.project_current_snapshot_deltas
+		(project_id, delta_session_id, current_session_id, applied_at) VALUES (?, toUUID(?), toUUID(?), ?)`,
+		snap.ProjectID, deltaSessionID, snap.CurrentSessionID, snap.UpdatedAt); err != nil {
+		applog.Warnf("storage", "recording committed snapshot delta %s: %v", deltaSessionID, err)
+	} else if err := s.trimProjectCurrentSnapshotDeltas(ctx, snap.ProjectID, maxDeltas); err != nil {
+		applog.Warnf("storage", "trimming committed snapshot deltas for %s: %v", snap.ProjectID, err)
+	}
+	if err := s.cleanupSupersededDeltaPlanPredecessor(ctx, snap); err != nil {
+		applog.Warnf("storage", "cleaning superseded delta predecessor for %s: %v", snap.ProjectID, err)
+	}
+	if err := s.cleanupOlderPublishedCurrentSnapshots(ctx, snap); err != nil {
+		applog.Warnf("storage", "cleaning older published current snapshots for %s: %v", snap.ProjectID, err)
+	}
+}
+
+// Keep the previous published session readable while clients finish requests
+// pinned to its ID. Select only formerly published sessions, never raw crawls.
+func (s *Store) cleanupOlderPublishedCurrentSnapshots(ctx context.Context, snap ProjectCurrentSnapshot) error {
+	rows, err := s.conn.Query(ctx, `SELECT toString(current_session_id)
+		FROM crawlobserver.project_current_snapshot_promotions_v2
+		WHERE project_id = ? AND current_session_id != toUUID(?)
+		GROUP BY current_session_id ORDER BY max(snapshot_revision) DESC LIMIT 8 OFFSET 1`, snap.ProjectID, snap.CurrentSessionID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if id != snap.BaselineSessionID {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if err := s.deleteSyntheticSnapshotSessionChecked(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Once D3 is durably canonical, its live plan references D2. D2's own plan
@@ -830,8 +927,13 @@ func (s *Store) obsoleteSyntheticSnapshotSessions(ctx context.Context, snap Proj
 		WHERE project_id = ? AND label IN (?, ?)
 		  AND id != toUUID(?)
 		  AND (? = '' OR id != toUUID(?))
+		  AND id NOT IN (
+			SELECT current_session_id FROM crawlobserver.project_current_snapshot_promotions_v2
+			WHERE project_id = ? AND current_session_id != toUUID(?)
+			GROUP BY current_session_id ORDER BY max(snapshot_revision) DESC LIMIT 1
+		  )
 		ORDER BY started_at, id`, snap.ProjectID, CurrentSnapshotLabel, CurrentBaselineSnapshotLabel,
-		snap.CurrentSessionID, snap.BaselineSessionID, snap.BaselineSessionID)
+		snap.CurrentSessionID, snap.BaselineSessionID, snap.BaselineSessionID, snap.ProjectID, snap.CurrentSessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1151,28 +1253,28 @@ func (s *Store) copySessionForSnapshot(ctx context.Context, sourceSessionID, tar
 	if err := s.copySnapshotSitemapURLs(ctx, sourceSessionID, targetSessionID); err != nil {
 		return err
 	}
-	return nil
+	return s.CopySnapshotSitemapAudit(ctx, sourceSessionID, targetSessionID)
 }
 
-func (s *Store) overlayDeltaPages(ctx context.Context, currentSessionID, deltaSessionID string) error {
+func (s *Store) overlayDeltaPages(ctx context.Context, currentSessionID, deltaSessionID string, protected ...string) error {
 	return s.conn.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO crawlobserver.pages (%s)
 		SELECT toUUID(?), %s
 		FROM crawlobserver.pages FINAL
-		WHERE crawl_session_id = ? AND status_code != 304`, snapshotPageColumns, snapshotPageSelectColumns),
-		currentSessionID, deltaSessionID,
+		WHERE crawl_session_id = ? AND (`+finalOutcomeHTTPStatus+`) != 304 AND NOT has(?, url)`, snapshotPageColumns, snapshotPageSelectColumns),
+		currentSessionID, deltaSessionID, protected,
 	)
 }
 
-func (s *Store) overlayDeltaLinks(ctx context.Context, currentSessionID, deltaSessionID string) error {
+func (s *Store) overlayDeltaLinks(ctx context.Context, currentSessionID, deltaSessionID string, protected ...string) error {
 	if err := s.conn.Exec(ctx, `
 		ALTER TABLE crawlobserver.links DELETE
 		WHERE crawl_session_id = ?
 		  AND source_url IN (
-			SELECT url FROM crawlobserver.pages FINAL WHERE crawl_session_id = ? AND status_code != 304
+			SELECT url FROM crawlobserver.pages FINAL WHERE crawl_session_id = ? AND (`+finalOutcomeHTTPStatus+`) != 304 AND NOT has(?, url)
 		  )
 		SETTINGS mutations_sync = 1`,
-		currentSessionID, deltaSessionID,
+		currentSessionID, deltaSessionID, protected,
 	); err != nil {
 		return fmt.Errorf("removing current links for delta pages: %w", err)
 	}
@@ -1184,10 +1286,11 @@ func (s *Store) overlayDeltaLinks(ctx context.Context, currentSessionID, deltaSe
 		SELECT toUUID(?), source_url, target_url, anchor_text, rel, is_internal, tag,
 		       link_location, landmark, xpath, depth, document_index, block_signature, crawled_at
 		FROM crawlobserver.links
-		WHERE crawl_session_id = ?
-		  AND source_url NOT IN (
-				SELECT url FROM crawlobserver.pages FINAL WHERE crawl_session_id = ? AND status_code = 304
-		  )`, currentSessionID, deltaSessionID, deltaSessionID)
+		WHERE crawl_session_id = ? AND NOT has(?, source_url)
+		  AND source_url IN (
+				SELECT url FROM crawlobserver.pages FINAL WHERE crawl_session_id = ? AND (`+finalOutcomeHTTPStatus+`) != 304
+				AND (`+finalOutcomeHTTPStatus+`) NOT BETWEEN 500 AND 599
+		  )`, currentSessionID, deltaSessionID, protected, deltaSessionID)
 }
 
 func (s *Store) copySnapshotPages(ctx context.Context, sourceSessionID, targetSessionID string) error {
@@ -1312,6 +1415,10 @@ func (s *Store) DeleteProjectCurrentSnapshot(ctx context.Context, projectID stri
 	}
 	if err := s.clearProjectCurrentSnapshotDeltas(ctx, projectID); err != nil {
 		return err
+	}
+	if err := s.conn.Exec(ctx, `ALTER TABLE crawlobserver.current_snapshot_server_error_observations DELETE
+		WHERE project_id = ? SETTINGS mutations_sync = 1`, projectID); err != nil {
+		return fmt.Errorf("deleting project server-error observations: %w", err)
 	}
 	if err := s.conn.Exec(ctx, `
 		ALTER TABLE crawlobserver.project_current_snapshots DELETE

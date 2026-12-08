@@ -51,7 +51,7 @@
   };
 
   function subViewNeedsAudit(id) {
-    return id !== 'overview' && id !== 'core-web-vitals' && id !== 'structured-data';
+    return id !== 'overview' && id !== 'core-web-vitals' && id !== 'structured-data' && id !== 'sitemaps';
   }
 
   async function loadAudit() {
@@ -101,6 +101,8 @@
     <CoreWebVitalsReport {sessionId} {onnavigate} {onerror} />
   {:else if subView === 'structured-data'}
     <StructuredDataReport {sessionId} {onnavigate} {onerror} />
+  {:else if subView === 'sitemaps'}
+    <SitemapReport {sessionId} {isRunning} {onnavigate} />
   {:else if auditLoading}
     <p class="reports-msg-muted">{t('reports.loadingAudit')}</p>
   {:else if auditError && !auditData}
@@ -123,8 +125,6 @@
     <LinksReport {stats} audit={auditData} {sessionId} {onnavigate} />
   {:else if subView === 'structure'}
     <StructureReport {stats} audit={auditData} {sessionId} {onnavigate} />
-  {:else if subView === 'sitemaps'}
-    <SitemapReport {stats} audit={auditData} {sessionId} {onnavigate} />
   {:else if subView === 'international'}
     <InternationalReport {stats} audit={auditData} {sessionId} {onnavigate} />
   {/if}

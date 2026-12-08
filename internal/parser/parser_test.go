@@ -226,6 +226,9 @@ func TestParsePageDatesPrefersJSONLD(t *testing.T) {
 	if data.ModifiedAt == nil || data.ModifiedAt.Format("2006-01-02") != "2024-04-05" {
 		t.Errorf("ModifiedAt = %v, want JSON-LD date", data.ModifiedAt)
 	}
+	if data.ModifiedAtSource != "json_ld" || data.ModifiedAtPrecision != "date" || data.ModifiedAtProvenance != "json_ld[1].dateModified" {
+		t.Errorf("Modified date evidence = %q/%q/%q, want JSON-LD date evidence", data.ModifiedAtSource, data.ModifiedAtPrecision, data.ModifiedAtProvenance)
+	}
 }
 
 func TestParsePageDatesFallsBackToMetaAndIgnoresInvalidValues(t *testing.T) {
@@ -244,6 +247,52 @@ func TestParsePageDatesFallsBackToMetaAndIgnoresInvalidValues(t *testing.T) {
 	}
 	if data.ModifiedAt == nil || data.ModifiedAt.Format("2006-01-02T15:04:05Z") != "2025-06-08T09:10:11Z" {
 		t.Errorf("ModifiedAt = %v, want meta fallback", data.ModifiedAt)
+	}
+	if data.ModifiedAtSource != "meta" || data.ModifiedAtPrecision != "datetime" || data.ModifiedAtProvenance != "meta.name=dateModified" {
+		t.Errorf("Modified date evidence = %q/%q/%q, want meta name evidence", data.ModifiedAtSource, data.ModifiedAtPrecision, data.ModifiedAtProvenance)
+	}
+}
+
+func TestParsePageDateMetaAttributeProvenance(t *testing.T) {
+	tests := []struct {
+		name       string
+		meta       string
+		provenance string
+		precision  string
+	}{
+		{
+			name:       "property",
+			meta:       `<meta property="og:updated_time" content=" 2025-06-08 ">`,
+			provenance: "meta.property=og:updated_time",
+			precision:  "date",
+		},
+		{
+			name:       "name",
+			meta:       `<meta name="dateModified" content="2025-06-08T09:10:11Z">`,
+			provenance: "meta.name=dateModified",
+			precision:  "datetime",
+		},
+		{
+			name:       "itemprop",
+			meta:       `<meta itemprop="dateModified" content="2025-06-08">`,
+			provenance: "meta.itemprop=dateModified",
+			precision:  "date",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := Parse([]byte(`<html><head>`+tt.meta+`</head><body></body></html>`), "https://example.com/article")
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if data.ModifiedAt == nil {
+				t.Fatal("ModifiedAt = nil, want parsed date")
+			}
+			if data.ModifiedAtSource != "meta" || data.ModifiedAtPrecision != tt.precision || data.ModifiedAtProvenance != tt.provenance {
+				t.Errorf("Modified date evidence = %q/%q/%q, want meta/%q/%q", data.ModifiedAtSource, data.ModifiedAtPrecision, data.ModifiedAtProvenance, tt.precision, tt.provenance)
+			}
+		})
 	}
 }
 

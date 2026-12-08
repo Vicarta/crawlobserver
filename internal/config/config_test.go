@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"database/sql"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 )
@@ -28,6 +30,10 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Crawler.MaxBodySize != 10*1024*1024 {
 		t.Errorf("MaxBodySize = %d, want 10MB", cfg.Crawler.MaxBodySize)
+	}
+	pressure := cfg.Crawler.PrimaryRequestPressure
+	if pressure.MaxInFlightPerOrigin != 2 || pressure.MinimumStartInterval != 0 || pressure.FailureWindow != 20 || pressure.FailureTrigger != 3 || pressure.InitialCooldown != 5*time.Second || pressure.MaximumCooldown != 60*time.Second || pressure.RecoverySuccesses != 5 {
+		t.Errorf("PrimaryRequestPressure = %#v, want conservative defaults", pressure)
 	}
 	if !cfg.Crawler.RespectRobots {
 		t.Error("RespectRobots should default to true")
@@ -84,6 +90,30 @@ func TestSessionFinalizationMetadataPreservesExistingConfigMetadata(t *testing.T
 	}
 }
 
+func TestSessionConfigJSONPreservesPrimaryRequestPressure(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	raw, err := SessionConfigJSON(cfg)
+	if err != nil {
+		t.Fatalf("SessionConfigJSON() error = %v", err)
+	}
+	var saved struct {
+		Crawler struct {
+			PrimaryRequestPressure PrimaryRequestPressureConfig `json:"PrimaryRequestPressure"`
+		} `json:"Crawler"`
+	}
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		t.Fatalf("unmarshal saved config: %v", err)
+	}
+	if saved.Crawler.PrimaryRequestPressure != cfg.Crawler.PrimaryRequestPressure {
+		t.Fatalf("saved pressure = %#v, want %#v", saved.Crawler.PrimaryRequestPressure, cfg.Crawler.PrimaryRequestPressure)
+	}
+}
+
 func TestWriterStateDirUsesNestedRelativeSQLiteParent(t *testing.T) {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
@@ -112,6 +142,16 @@ func TestValidateRejectsInvalid(t *testing.T) {
 	}{
 		{"zero workers", func(c *Config) { c.Crawler.Workers = 0 }},
 		{"negative delay", func(c *Config) { c.Crawler.Delay = -1 }},
+		{"zero pressure concurrency", func(c *Config) { c.Crawler.PrimaryRequestPressure.MaxInFlightPerOrigin = 0 }},
+		{"pressure concurrency above range", func(c *Config) { c.Crawler.PrimaryRequestPressure.MaxInFlightPerOrigin = 101 }},
+		{"negative pressure start interval", func(c *Config) { c.Crawler.PrimaryRequestPressure.MinimumStartInterval = -1 }},
+		{"pressure start interval above range", func(c *Config) { c.Crawler.PrimaryRequestPressure.MinimumStartInterval = time.Minute + 1 }},
+		{"zero pressure window", func(c *Config) { c.Crawler.PrimaryRequestPressure.FailureWindow = 0 }},
+		{"pressure trigger exceeds window", func(c *Config) { c.Crawler.PrimaryRequestPressure.FailureTrigger = 21 }},
+		{"zero initial pressure cooldown", func(c *Config) { c.Crawler.PrimaryRequestPressure.InitialCooldown = 0 }},
+		{"maximum pressure cooldown below initial", func(c *Config) { c.Crawler.PrimaryRequestPressure.MaximumCooldown = 4 * time.Second }},
+		{"maximum pressure cooldown above range", func(c *Config) { c.Crawler.PrimaryRequestPressure.MaximumCooldown = 11 * time.Minute }},
+		{"zero pressure recovery successes", func(c *Config) { c.Crawler.PrimaryRequestPressure.RecoverySuccesses = 0 }},
 		{"zero timeout", func(c *Config) { c.Crawler.Timeout = 0 }},
 		{"zero max_body_size", func(c *Config) { c.Crawler.MaxBodySize = 0 }},
 		{"empty user_agent", func(c *Config) { c.Crawler.UserAgent = "" }},

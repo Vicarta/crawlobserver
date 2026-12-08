@@ -39,6 +39,9 @@ type PageData struct {
 	MicrodataTypes        []string
 	PublishedAt           *time.Time
 	ModifiedAt            *time.Time
+	ModifiedAtSource      string
+	ModifiedAtPrecision   string
+	ModifiedAtProvenance  string
 	WordCount             int
 	ContentHash           uint64 // SimHash fingerprint of visible body text
 	Resources             []PageResource
@@ -111,7 +114,7 @@ func ParseWithOptions(body []byte, pageURL string, opts ParseOptions) (*PageData
 	data.SchemaTypes = extractSchemaTypes(doc)
 	data.JSONLDBlocks = extractJSONLDBlocks(doc)
 	data.StructuredDataFormats, data.MicrodataTypes = extractStructuredDataFormats(doc)
-	data.PublishedAt, data.ModifiedAt = extractPageDates(doc, data.JSONLDBlocks)
+	data.PublishedAt, data.ModifiedAt, data.ModifiedAtSource, data.ModifiedAtPrecision, data.ModifiedAtProvenance = extractPageDates(doc, data.JSONLDBlocks)
 	data.WordCount = countWords(doc)
 	data.ContentHash = SimHash(ExtractMainContent(body, baseURL))
 	data.Resources = ExtractResources(doc, baseURL)

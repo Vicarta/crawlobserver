@@ -2,12 +2,16 @@ package crawler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +109,15 @@ type Engine struct {
 	footerSelectorPatterns       []string
 	initialSitemaps              []storage.SitemapRow
 	initialSitemapURLs           []storage.SitemapURLRow
+	initialSitemapAudit          *storage.SitemapObservationRow
+	initialSitemapEvidence       []storage.SitemapURLEvidenceRow
+	sitemapObservationCohortID   string
+	eligibilityPolicyJSON        string
+	eligibilityPolicyHash        string
+	sitemapDispositionMu         sync.Mutex
+	sitemapDispositions          map[string]storage.SitemapDispositionRow
+	sitemapIdentityURLs          map[string][]string
+	pendingSitemapDispositions   []storage.SitemapDispositionRow
 	httpValidators               map[string]fetcher.RequestValidators
 
 	ctx      context.Context
@@ -146,11 +159,25 @@ func NewEngine(cfg *config.Config, store *storage.Store) *Engine {
 		ForceIPv4:       cfg.Crawler.ForceIPv4,
 		AllowPrivateIPs: cfg.Crawler.AllowPrivateIPs,
 	}
+	pressure := cfg.Crawler.PrimaryRequestPressure.WithDefaults()
+	minimumStartInterval := pressure.MinimumStartInterval
+	if cfg.Crawler.Delay > minimumStartInterval {
+		minimumStartInterval = cfg.Crawler.Delay
+	}
+	cfg.Crawler.PrimaryRequestPressure = pressure
 	return &Engine{
-		cfg:        cfg,
-		store:      store,
-		front:      frontier.New(cfg.Crawler.Delay, cfg.Crawler.MaxFrontierSize),
-		fetch:      fetcher.New(cfg.Crawler.UserAgent, cfg.Crawler.Timeout, cfg.Crawler.MaxBodySize, dialOpts, fetcher.TLSProfile(cfg.Crawler.TLSProfile)),
+		cfg:   cfg,
+		store: store,
+		front: frontier.New(cfg.Crawler.Delay, cfg.Crawler.MaxFrontierSize),
+		fetch: fetcher.New(cfg.Crawler.UserAgent, cfg.Crawler.Timeout, cfg.Crawler.MaxBodySize, dialOpts, fetcher.TLSProfile(cfg.Crawler.TLSProfile), fetcher.PressureConfig{
+			MaxInFlightPerOrigin: pressure.MaxInFlightPerOrigin,
+			MinimumStartInterval: minimumStartInterval,
+			FailureWindow:        pressure.FailureWindow,
+			FailureTrigger:       pressure.FailureTrigger,
+			InitialCooldown:      pressure.InitialCooldown,
+			MaximumCooldown:      pressure.MaximumCooldown,
+			RecoverySuccesses:    pressure.RecoverySuccesses,
+		}),
 		robots:     fetcher.NewRobotsCache(cfg.Crawler.UserAgent, cfg.Crawler.Timeout, dialOpts, fetcher.TLSProfile(cfg.Crawler.TLSProfile)),
 		retryQueue: NewRetryQueue(),
 		hostHealth: NewHostHealth(),
@@ -187,6 +214,13 @@ func (e *Engine) SetSessionID(id string) {
 func (e *Engine) SetInitialSitemapObservation(sitemaps []storage.SitemapRow, sitemapURLs []storage.SitemapURLRow) {
 	e.initialSitemaps = append([]storage.SitemapRow(nil), sitemaps...)
 	e.initialSitemapURLs = append([]storage.SitemapURLRow(nil), sitemapURLs...)
+}
+
+// SetInitialSitemapAudit supplies the typed Delta observation separately from
+// the legacy sitemap rows so zero-URL and partial outcomes remain durable.
+func (e *Engine) SetInitialSitemapAudit(observation storage.SitemapObservationRow, evidence []storage.SitemapURLEvidenceRow) {
+	e.initialSitemapAudit = &observation
+	e.initialSitemapEvidence = append([]storage.SitemapURLEvidenceRow(nil), evidence...)
 }
 
 // SetHTTPValidators supplies retained baseline validators for an enabled
@@ -402,6 +436,7 @@ func (e *Engine) initCrawl(seeds []string) error {
 	}
 	e.maxPages = int64(e.cfg.Crawler.MaxPages)
 	e.buildScope()
+	e.setSitemapEligibilityPolicy()
 	buf := storage.NewBuffer(e.store, e.cfg.Storage.BatchSize, e.cfg.Storage.FlushInterval, e.session.ID)
 	e.bufferMu.Lock()
 	e.buffer = buf
@@ -457,8 +492,18 @@ func (e *Engine) initCrawl(seeds []string) error {
 }
 
 func (e *Engine) persistInitialSitemapObservation() error {
-	if len(e.initialSitemaps) == 0 && len(e.initialSitemapURLs) == 0 {
+	if len(e.initialSitemaps) == 0 && len(e.initialSitemapURLs) == 0 && e.initialSitemapAudit == nil {
 		return nil
+	}
+	if e.initialSitemapAudit != nil {
+		e.initialSitemapAudit.CrawlSessionID = e.session.ID
+		if e.initialSitemapAudit.SourceSessionID == "" {
+			e.initialSitemapAudit.SourceSessionID = e.session.ID
+		}
+		if err := e.store.InsertSitemapObservation(e.ctx, *e.initialSitemapAudit); err != nil {
+			return fmt.Errorf("persisting planned sitemap audit: %w", err)
+		}
+		e.sitemapObservationCohortID = e.session.ID
 	}
 	for i := range e.initialSitemaps {
 		e.initialSitemaps[i].CrawlSessionID = e.session.ID
@@ -471,6 +516,20 @@ func (e *Engine) persistInitialSitemapObservation() error {
 	}
 	if err := e.store.InsertSitemapURLs(e.ctx, e.initialSitemapURLs); err != nil {
 		return fmt.Errorf("persisting planned sitemap URLs: %w", err)
+	}
+	for i := range e.initialSitemapEvidence {
+		e.initialSitemapEvidence[i].CrawlSessionID = e.session.ID
+		if e.initialSitemapEvidence[i].SourceSessionID == "" {
+			e.initialSitemapEvidence[i].SourceSessionID = e.session.ID
+		}
+	}
+	if err := e.store.InsertSitemapURLEvidence(e.ctx, e.initialSitemapEvidence); err != nil {
+		e.recordSitemapPersistenceErrorDispositions(e.initialSitemapEvidence, time.Now().UTC())
+		return fmt.Errorf("persisting planned sitemap URL evidence: %w", err)
+	}
+	if err := e.initializeSitemapDispositions(e.ctx, e.initialSitemapEvidence); err != nil {
+		e.recordSitemapPersistenceErrorDispositions(e.initialSitemapEvidence, time.Now().UTC())
+		return fmt.Errorf("persisting planned sitemap dispositions: %w", err)
 	}
 	applog.Infof("crawler", "%s persisted planned sitemap observation: %d sitemap(s), %d URL(s)", e.logTag(), len(e.initialSitemaps), len(e.initialSitemapURLs))
 	return nil
@@ -532,6 +591,7 @@ func (e *Engine) admitDiscoveredURL(targetURL string, depth int, foundOn string)
 	}) {
 		return false
 	}
+	e.recordSitemapDisposition(targetURL, storage.SitemapDispositionQueued, "discovered", time.Now().UTC())
 	e.discoveredPages++
 	return true
 }
@@ -822,7 +882,7 @@ func (e *Engine) dispatcher(fetchCh chan<- *frontier.CrawlURL) {
 				}
 				// Force exit if no progress for 30 seconds (but not while CF solves are in flight)
 				lastProgress := e.lastProgressAt.Load()
-				if lastProgress > 0 && time.Now().Unix()-lastProgress > 30 && e.pendingCFSolves.Load() == 0 {
+				if lastProgress > 0 && time.Now().Unix()-lastProgress > 30 && e.pendingCFSolves.Load() == 0 && !e.fetch.WaitingForOrigin() {
 					applog.Infof("crawler", "%s No progress for 30s with empty frontier, finishing (pending retries: %d)", e.logTag(), e.pendingRetries.Load())
 					return
 				}
@@ -861,6 +921,7 @@ func (e *Engine) fetchWorker(id int, in <-chan *frontier.CrawlURL, out chan<- *f
 		// If this host is permanently blocked by CF, skip it.
 		host := extractHost(crawlURL.URL)
 		if e.isHostCFBlocked(host) {
+			e.recordSitemapDisposition(crawlURL.URL, storage.SitemapDispositionInterrupted, "challenge_blocked", time.Now().UTC())
 			continue
 		}
 
@@ -874,6 +935,7 @@ func (e *Engine) fetchWorker(id int, in <-chan *frontier.CrawlURL, out chan<- *f
 		allowed := e.robots.IsAllowed(crawlURL.URL)
 		if e.cfg.Crawler.RespectRobots && !allowed {
 			applog.Infof("crawler", "%s Blocked by robots.txt: %s", e.logTag(), crawlURL.URL)
+			e.recordSitemapDisposition(crawlURL.URL, storage.SitemapDispositionRobotsBlocked, "robots_blocked", time.Now().UTC())
 			continue
 		}
 
@@ -1005,6 +1067,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 		}
 
 		now := time.Now()
+		e.recordSitemapPageOutcome(result.URL, result.Attempt > 0, now)
 
 		// Detect redirects: if the URL changed, we followed a redirect.
 		// Store the original redirect status code instead of the final 200,
@@ -1038,6 +1101,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 			pageRow.StatusCode = uint16(result.RedirectChain[0].StatusCode)
 			pageRow.BodySize = 0
 		}
+		e.stampPageOutcome(&pageRow, result, isRedirect, now)
 
 		// Extract response headers info
 		if enc, ok := result.Headers["Content-Encoding"]; ok {
@@ -1058,6 +1122,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 		// For redirects: store the redirect row immediately, then create
 		// a second page row for the final URL that gets the parsed content.
 		if isRedirect {
+			e.setSitemapEligibility(&pageRow, result, true, false)
 			ensureNonNilArrays(&pageRow)
 			e.buffer.AddPage(pageRow)
 
@@ -1078,6 +1143,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 				Headers:         result.Headers,
 			}
 			e.applyRescanMeta(&pageRow)
+			e.stampPageOutcome(&pageRow, result, isRedirect, now)
 			if enc, ok := result.Headers["Content-Encoding"]; ok {
 				pageRow.ContentEncoding = enc
 			}
@@ -1089,6 +1155,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 		// A 304 is durable Delta audit evidence, but has no body or graph
 		// mutation to parse, extract, render, resource-check, or discover.
 		if result.StatusCode == http.StatusNotModified {
+			e.setSitemapEligibility(&pageRow, result, isRedirect, false)
 			ensureNonNilArrays(&pageRow)
 			e.buffer.AddPage(pageRow)
 			continue
@@ -1113,6 +1180,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 		}
 
 		// Parse HTML if applicable
+		pageParsed := false
 		if result.IsHTML() && len(result.Body) > 0 && result.Error == "" {
 			pageData, err := parser.ParseWithOptions(result.Body, result.FinalURL, parser.ParseOptions{
 				FooterSelectors: e.footerSelectorPatterns,
@@ -1121,6 +1189,7 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 			if err != nil {
 				applog.Warnf("crawler", "Parse error for %s: %v", result.URL, err)
 			} else {
+				pageParsed = true
 				pageRow.Title = pageData.Title
 				pageRow.TitleLength = seoTextLength(pageData.Title)
 				pageRow.Canonical = pageData.Canonical
@@ -1153,8 +1222,16 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 				pageRow.StructuredDataTypes = technicalReport.Types
 				pageRow.PageCreatedAt = pageData.PublishedAt
 				pageRow.PageModifiedAt = pageData.ModifiedAt
+				pageRow.PageModifiedSource = pageData.ModifiedAtSource
+				pageRow.PageModifiedPrecision = pageData.ModifiedAtPrecision
+				pageRow.PageModifiedProvenance = "static." + pageData.ModifiedAtProvenance
 				if pageRow.PageModifiedAt == nil {
 					pageRow.PageModifiedAt = lastModifiedFromHeaders(result.Headers)
+					if pageRow.PageModifiedAt != nil {
+						pageRow.PageModifiedSource = "http_last_modified"
+						pageRow.PageModifiedPrecision = "datetime"
+						pageRow.PageModifiedProvenance = "http.last-modified"
+					}
 				}
 
 				// Structured data validation
@@ -1246,6 +1323,8 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 
 				// JS rendering: check if this page needs rendering
 				if e.renderPool != nil && needsBrowserRender(e.measureCWV, e.renderMode, result.Body, pageData) {
+					e.stampPageOutcome(&pageRow, result, isRedirect, now)
+					e.setSitemapEligibility(&pageRow, result, isRedirect, pageParsed)
 					ensureNonNilArrays(&pageRow)
 					select {
 					case e.renderCh <- &renderItem{
@@ -1267,6 +1346,8 @@ func (e *Engine) parseWorker(id int, in <-chan *fetcher.FetchResult) {
 			}
 		}
 
+		e.stampPageOutcome(&pageRow, result, isRedirect, now)
+		e.setSitemapEligibility(&pageRow, result, isRedirect, pageParsed)
 		ensureNonNilArrays(&pageRow)
 		e.buffer.AddPage(pageRow)
 	}
@@ -1289,6 +1370,76 @@ func lastModifiedFromHeaders(headers map[string]string) *time.Time {
 		return &utc
 	}
 	return nil
+}
+
+func (e *Engine) setSitemapEligibilityPolicy() {
+	patterns := append([]string(nil), e.excludePatterns...)
+	sort.Strings(patterns)
+	policy, err := json.Marshal(struct {
+		Revision        string   `json:"revision"`
+		CrawlScope      string   `json:"crawl_scope"`
+		RespectRobots   bool     `json:"respect_robots"`
+		ExcludePatterns []string `json:"exclude_patterns"`
+	}{
+		Revision: "sitemap-eligibility-v1", CrawlScope: e.cfg.Crawler.CrawlScope,
+		RespectRobots: e.cfg.Crawler.RespectRobots, ExcludePatterns: patterns,
+	})
+	if err != nil {
+		e.eligibilityPolicyJSON = "{}"
+	} else {
+		e.eligibilityPolicyJSON = string(policy)
+	}
+	digest := sha256.Sum256([]byte(e.eligibilityPolicyJSON))
+	e.eligibilityPolicyHash = hex.EncodeToString(digest[:])
+}
+
+func (e *Engine) stampPageOutcome(row *storage.PageRow, result *fetcher.FetchResult, requestedRedirect bool, observedAt time.Time) {
+	if row == nil || result == nil {
+		return
+	}
+	row.RequestedURL = result.URL
+	row.OutcomeSourceSessionID = e.session.ID
+	row.SitemapObservationCohortID = e.sitemapObservationCohortID
+	row.OutcomeObservedAt = observedAt
+	row.OutcomeStatusCode = uint16(result.StatusCode)
+	if requestedRedirect && len(result.RedirectChain) > 0 {
+		row.OutcomeStatusCode = uint16(result.RedirectChain[0].StatusCode)
+	}
+	row.OutcomeFinalStatusCode = uint16(result.StatusCode)
+	row.SitemapEligibilitySourceSessionID = e.session.ID
+	row.SitemapEligibilityPolicyJSON = e.eligibilityPolicyJSON
+	row.SitemapEligibilityPolicyHash = e.eligibilityPolicyHash
+}
+
+func (e *Engine) setSitemapEligibility(row *storage.PageRow, result *fetcher.FetchResult, requestedRedirect, parsed bool) {
+	if row == nil || result == nil {
+		return
+	}
+	state, reason := "ineligible", "technical"
+	switch {
+	case result.StatusCode == http.StatusNotModified:
+		state, reason = "unknown", "not_modified"
+	case !e.isInScope(result.URL):
+		state, reason = "excluded", "out_of_scope"
+	case e.isExcluded(result.URL):
+		state, reason = "excluded", "excluded_pattern"
+	case requestedRedirect:
+		state, reason = "ineligible", "redirect"
+	case result.Error != "" || result.StatusCode < 200 || result.StatusCode >= 300:
+		state, reason = "ineligible", "technical"
+	case !result.IsHTML():
+		state, reason = "ineligible", "non_html"
+	case !parsed:
+		state, reason = "ineligible", "parse_unavailable"
+	case strings.Contains(strings.ToLower(row.MetaRobots), "noindex") || strings.Contains(strings.ToLower(row.XRobotsTag), "noindex"):
+		state, reason = "ineligible", "noindex"
+	case row.Canonical != "" && !row.CanonicalIsSelf && row.Canonical != result.URL && row.Canonical != result.FinalURL:
+		state, reason = "ineligible", "canonical_away"
+	default:
+		state, reason = "eligible", "self_canonical_html_2xx"
+	}
+	row.SitemapEligibilityState = state
+	row.SitemapEligibilityReason = reason
 }
 
 // retryDispatcher polls the retry queue and sends ready items to fetchCh.
@@ -1783,12 +1934,26 @@ func (e *Engine) flushResourceRefs() {
 // discoverAndPersistSitemaps fetches sitemaps from robots.txt directives and persists them.
 func (e *Engine) discoverAndPersistSitemaps() {
 	sitemapURLs := e.robots.SitemapURLs()
+	var observation fetcher.SitemapObservation
 	if len(sitemapURLs) == 0 {
+		now := time.Now().UTC()
+		observation = fetcher.SitemapObservation{
+			StartedAt: now, FetchedAt: now, FinishedAt: now,
+			Trust:   fetcher.SitemapTrustUnavailable,
+			Failure: &fetcher.SitemapFailure{Kind: fetcher.SitemapFailureNoRoots, Message: "no sitemap URLs were available"},
+		}
+	} else {
+		observation = fetcher.ObserveSitemaps(e.ctx, e.fetch.Client(), e.cfg.Crawler.UserAgent, sitemapURLs)
+	}
+	observationRow, evidence := storage.SitemapAuditFromObservation(e.session.ID, sitemapURLs, observation)
+	if err := e.store.InsertSitemapObservation(e.ctx, observationRow); err != nil {
+		applog.Warnf("crawler", "%s failed to persist sitemap observation: %v", e.logTag(), err)
+		e.recordSitemapPersistenceErrorDispositions(evidence, time.Now().UTC())
 		return
 	}
+	e.sitemapObservationCohortID = e.session.ID
 
-	now := time.Now()
-	sitemapEntries := fetcher.DiscoverSitemaps(e.ctx, e.fetch.Client(), e.cfg.Crawler.UserAgent, sitemapURLs)
+	sitemapEntries := observation.Entries
 
 	parentMap := make(map[string]string)
 	for _, entry := range sitemapEntries {
@@ -1810,7 +1975,7 @@ func (e *Engine) discoverAndPersistSitemaps() {
 			URLCount:       uint32(len(entry.URLs)),
 			ParentURL:      parentMap[entry.URL],
 			StatusCode:     uint16(entry.StatusCode),
-			FetchedAt:      now,
+			FetchedAt:      observation.FetchedAt,
 		})
 		for _, u := range entry.URLs {
 			sitemapURLRows = append(sitemapURLRows, storage.SitemapURLRow{
@@ -1829,6 +1994,13 @@ func (e *Engine) discoverAndPersistSitemaps() {
 	}
 	if err := e.store.InsertSitemapURLs(e.ctx, sitemapURLRows); err != nil {
 		applog.Warnf("crawler", "failed to persist sitemap URLs: %v", err)
+	}
+	if err := e.store.InsertSitemapURLEvidence(e.ctx, evidence); err != nil {
+		applog.Warnf("crawler", "%s failed to persist sitemap URL evidence: %v", e.logTag(), err)
+		e.recordSitemapPersistenceErrorDispositions(evidence, time.Now().UTC())
+	} else if err := e.initializeSitemapDispositions(e.ctx, evidence); err != nil {
+		applog.Warnf("crawler", "%s failed to persist sitemap dispositions: %v", e.logTag(), err)
+		e.recordSitemapPersistenceErrorDispositions(evidence, time.Now().UTC())
 	}
 	if len(sitemapRows) > 0 {
 		applog.Infof("crawler", "Persisted %d sitemaps (%d URLs total)", len(sitemapRows), len(sitemapURLRows))
@@ -1915,6 +2087,7 @@ func (e *Engine) finalizeSession(bufState storage.BufferErrorState) error {
 		applog.Warnf("crawler", "%s PageRank computation failed: %v", e.logTag(), pageRankErr)
 	}
 	e.recordFinalizationMetadata(bufState, pageRankErr)
+	e.session.PrimaryRequestPressure = e.fetch.PressureSummary()
 	nearDuplicatesCtx, nearDuplicatesCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer nearDuplicatesCancel()
 	if err := e.store.ComputeNearDuplicates(nearDuplicatesCtx, e.session.ID); err != nil {
@@ -1928,6 +2101,11 @@ func (e *Engine) finalizeSession(bufState storage.BufferErrorState) error {
 	if finalStatus == "stopped" {
 		e.session.Stop = e.stopMetadata()
 	}
+	dispositionCtx, dispositionCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := e.finalizeSitemapDispositions(dispositionCtx); err != nil {
+		applog.Warnf("crawler", "%s failed to finalize sitemap dispositions: %v", e.logTag(), err)
+	}
+	dispositionCancel()
 	e.session.Status = finalStatus
 	e.session.FinishedAt = time.Now()
 	row := e.session.ToStorageRow()
@@ -2013,6 +2191,7 @@ func (e *Engine) renderWorker(id int, in <-chan *renderItem) {
 		if finalURL == "" {
 			finalURL = item.result.URL
 		}
+		renderedParsed := false
 
 		var renderResult *renderer.RenderResult
 		if e.measureCWV {
@@ -2046,6 +2225,7 @@ func (e *Engine) renderWorker(id int, in <-chan *renderItem) {
 			if err != nil {
 				item.pageRow.JSRenderError = fmt.Sprintf("parse rendered: %v", err)
 			} else {
+				renderedParsed = true
 				// Populate rendered fields
 				item.pageRow.RenderedTitle = renderedData.Title
 				item.pageRow.RenderedMetaDescription = renderedData.MetaDescription
@@ -2068,6 +2248,9 @@ func (e *Engine) renderWorker(id int, in <-chan *renderItem) {
 				}
 				if item.staticData.ModifiedAt == nil && renderedData.ModifiedAt != nil {
 					item.pageRow.PageModifiedAt = renderedData.ModifiedAt
+					item.pageRow.PageModifiedSource = renderedData.ModifiedAtSource
+					item.pageRow.PageModifiedPrecision = renderedData.ModifiedAtPrecision
+					item.pageRow.PageModifiedProvenance = "rendered." + renderedData.ModifiedAtProvenance
 				}
 
 				// Count rendered links and images
@@ -2134,6 +2317,8 @@ func (e *Engine) renderWorker(id int, in <-chan *renderItem) {
 			}
 		}
 
+		isRedirect := len(item.result.RedirectChain) > 0 && item.result.URL != item.result.FinalURL
+		e.setSitemapEligibility(&item.pageRow, item.result, isRedirect, item.staticData != nil || renderedParsed)
 		ensureNonNilArrays(&item.pageRow)
 		e.buffer.AddPage(item.pageRow)
 		if len(item.linkRows) > 0 {

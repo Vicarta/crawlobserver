@@ -630,11 +630,11 @@ snapshot, quality, and evidence projections for agent consumers.
 
 **Requirements:** EXTAPI-28-01, EXTAPI-28-02, TEST-28-01
 **Depends on:** Phase 25.1, Phase 27
-**Plans:** 0 plans
+**Plans:** 1 plan
 
 Plans:
-- [ ] TBD: External guide coverage, schema versioning, sanitized projections,
-  compatibility and contract tests.
+- [ ] 28-01: Versioned projections, OpenAPI contract, and authenticated rollout
+  acceptance (implementation pushed as `5f09eed`; rollout pending).
 
 ---
 *Last updated: 2026-08-26 after Phase 25.2 planning*

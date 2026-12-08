@@ -42,6 +42,7 @@ type ProjectQualitySettings struct {
 	DeltaCandidateCoveragePercent float64   `json:"delta_candidate_coverage_percent"`
 	DeltaStatus5xxPercent         float64   `json:"delta_status_5xx_percent"`
 	DeltaStatus5xxMinPages        int       `json:"delta_status_5xx_min_pages"`
+	ServerErrorConfirmations      int       `json:"server_error_confirmations,omitempty"`
 	DeltaRequireCanaries          bool      `json:"delta_require_canaries"`
 	UpdatedAt                     time.Time `json:"updated_at"`
 }
@@ -95,6 +96,7 @@ func DefaultProjectQualitySettings(projectID string) ProjectQualitySettings {
 		DeltaCandidateCoveragePercent: 100,
 		DeltaStatus5xxPercent:         5,
 		DeltaStatus5xxMinPages:        5,
+		ServerErrorConfirmations:      2,
 		DeltaRequireCanaries:          false,
 		UpdatedAt:                     time.Now().UTC(),
 	}
@@ -167,6 +169,9 @@ func sanitizeQualitySettings(in ProjectQualitySettings) ProjectQualitySettings {
 	if out.DeltaStatus5xxMinPages < 0 {
 		out.DeltaStatus5xxMinPages = 0
 	}
+	if out.ServerErrorConfirmations < 2 || out.ServerErrorConfirmations > 10 {
+		out.ServerErrorConfirmations = 2
+	}
 	return out
 }
 
@@ -199,7 +204,7 @@ func (s *Store) GetProjectQualitySettings(projectID string) (*ProjectQualitySett
 			delta_min_launched_candidates, delta_min_launched_percent,
 			delta_min_sitemap_candidates, delta_min_sitemap_percent,
 			delta_candidate_coverage_percent, delta_status_5xx_percent, delta_status_5xx_min_pages,
-			delta_require_canaries,
+			server_error_confirmations, delta_require_canaries,
 			updated_at
 		FROM project_quality_settings WHERE project_id = ?`, projectID)
 
@@ -218,7 +223,7 @@ func (s *Store) GetProjectQualitySettings(projectID string) (*ProjectQualitySett
 		&st.DeltaMinLaunchedCandidates, &st.DeltaMinLaunchedPercent,
 		&st.DeltaMinSitemapCandidates, &st.DeltaMinSitemapPercent,
 		&st.DeltaCandidateCoveragePercent, &st.DeltaStatus5xxPercent, &st.DeltaStatus5xxMinPages,
-		&deltaRequireCanaries,
+		&st.ServerErrorConfirmations, &deltaRequireCanaries,
 		&st.UpdatedAt,
 	); err != nil {
 		if err == sql.ErrNoRows {
@@ -251,9 +256,9 @@ func (s *Store) SaveProjectQualitySettings(settings ProjectQualitySettings) (*Pr
 			delta_min_launched_candidates, delta_min_launched_percent,
 			delta_min_sitemap_candidates, delta_min_sitemap_percent,
 			delta_candidate_coverage_percent, delta_status_5xx_percent, delta_status_5xx_min_pages,
-			delta_require_canaries,
+			server_error_confirmations, delta_require_canaries,
 			updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id) DO UPDATE SET
 			enabled = excluded.enabled,
 			min_trusted_score = excluded.min_trusted_score,
@@ -286,6 +291,7 @@ func (s *Store) SaveProjectQualitySettings(settings ProjectQualitySettings) (*Pr
 			delta_candidate_coverage_percent = excluded.delta_candidate_coverage_percent,
 			delta_status_5xx_percent = excluded.delta_status_5xx_percent,
 			delta_status_5xx_min_pages = excluded.delta_status_5xx_min_pages,
+			server_error_confirmations = excluded.server_error_confirmations,
 			delta_require_canaries = excluded.delta_require_canaries,
 			updated_at = excluded.updated_at`,
 		settings.ProjectID, boolInt(settings.Enabled), settings.MinTrustedScore, settings.UntrustedScoreBelow,
@@ -300,7 +306,7 @@ func (s *Store) SaveProjectQualitySettings(settings ProjectQualitySettings) (*Pr
 		settings.DeltaMinLaunchedCandidates, settings.DeltaMinLaunchedPercent,
 		settings.DeltaMinSitemapCandidates, settings.DeltaMinSitemapPercent,
 		settings.DeltaCandidateCoveragePercent, settings.DeltaStatus5xxPercent, settings.DeltaStatus5xxMinPages,
-		boolInt(settings.DeltaRequireCanaries),
+		settings.ServerErrorConfirmations, boolInt(settings.DeltaRequireCanaries),
 		now,
 	)
 	if err != nil {

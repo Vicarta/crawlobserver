@@ -79,30 +79,44 @@ type PageRow struct {
 	SchemaTypes      []string
 	StructuredDataFields
 
-	HeadingOutline   []HeadingRow
-	PageCreatedAt    *time.Time
-	PageModifiedAt   *time.Time
-	Headers          map[string]string
-	RedirectChain    []RedirectHopRow
-	BodySize         uint64
-	FetchDurationMs  uint64
-	ContentEncoding  string
-	XRobotsTag       string
-	Error            string
-	Depth            uint16
-	FoundOn          string
-	SitemapSourceURL string
-	SitemapRawLoc    string
-	DiscoverySource  string
-	DiscoveryDetail  string
-	CandidateSources []string
-	IsInSitemap      bool
-	ProblemOrigin    string
-	PageRank         float64
-	ContentHash      uint64
-	BodyHTML         string
-	BodyTruncated    bool
-	CrawledAt        time.Time
+	HeadingOutline                    []HeadingRow
+	PageCreatedAt                     *time.Time
+	PageModifiedAt                    *time.Time
+	PageModifiedSource                string
+	PageModifiedPrecision             string
+	PageModifiedProvenance            string
+	SitemapEligibilityState           string
+	SitemapEligibilityReason          string
+	SitemapEligibilitySourceSessionID string
+	SitemapEligibilityPolicyJSON      string
+	SitemapEligibilityPolicyHash      string
+	OutcomeSourceSessionID            string
+	SitemapObservationCohortID        string
+	OutcomeObservedAt                 time.Time
+	OutcomeStatusCode                 uint16
+	OutcomeFinalStatusCode            uint16
+	RequestedURL                      string
+	Headers                           map[string]string
+	RedirectChain                     []RedirectHopRow
+	BodySize                          uint64
+	FetchDurationMs                   uint64
+	ContentEncoding                   string
+	XRobotsTag                        string
+	Error                             string
+	Depth                             uint16
+	FoundOn                           string
+	SitemapSourceURL                  string
+	SitemapRawLoc                     string
+	DiscoverySource                   string
+	DiscoveryDetail                   string
+	CandidateSources                  []string
+	IsInSitemap                       bool
+	ProblemOrigin                     string
+	PageRank                          float64
+	ContentHash                       uint64
+	BodyHTML                          string
+	BodyTruncated                     bool
+	CrawledAt                         time.Time
 
 	// JS Rendering
 	JSRendered         bool
@@ -296,6 +310,7 @@ type CrawlQualityPromotionEvent struct {
 	Reason                     string    `json:"reason,omitempty"`
 	Detail                     string    `json:"detail,omitempty"`
 	OccurredAt                 time.Time `json:"occurred_at"`
+	ServerErrorConfirmations   int       `json:"-"`
 }
 
 // CrawlQualityActionEvent is the durable audit/readback record for an
@@ -363,6 +378,7 @@ type ProjectCurrentSnapshot struct {
 
 // CrawlQualityMetrics is the aggregate data used by the quality evaluator.
 type CrawlQualityMetrics struct {
+	FinalPages           uint64
 	HTMLPages            uint64
 	InternalLinks        uint64
 	Status404            uint64

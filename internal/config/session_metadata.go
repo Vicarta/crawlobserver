@@ -23,6 +23,38 @@ type SessionFinalizationMetadata struct {
 	LostLinks       int64  `json:"lost_links,omitempty"`
 }
 
+type PrimaryRequestPressureObservation struct {
+	Origin       string `json:"origin"`
+	Requests     uint64 `json:"requests"`
+	PeakInFlight int    `json:"peak_in_flight"`
+	WaitMS       int64  `json:"wait_ms"`
+	MaxWaitMS    int64  `json:"max_wait_ms"`
+	ServerErrors uint64 `json:"server_errors"`
+	Timeouts     uint64 `json:"timeouts"`
+	Cooldowns    uint64 `json:"cooldowns"`
+	LastReason   string `json:"last_cooldown_reason,omitempty"`
+}
+
+func WithSessionPrimaryRequestPressure(raw string, observations []PrimaryRequestPressureObservation) string {
+	if len(observations) == 0 {
+		return raw
+	}
+	data := map[string]json.RawMessage{}
+	if raw != "" && json.Unmarshal([]byte(raw), &data) != nil {
+		return raw
+	}
+	encoded, err := json.Marshal(observations)
+	if err != nil || data == nil {
+		return raw
+	}
+	data["PrimaryRequestPressure"] = encoded
+	out, err := json.Marshal(data)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
 // WithSessionFinalizationMetadata enriches the saved session config with its
 // terminal PageRank and buffer outcomes.
 func WithSessionFinalizationMetadata(raw string, meta SessionFinalizationMetadata) string {

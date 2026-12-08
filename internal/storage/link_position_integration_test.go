@@ -43,6 +43,9 @@ func TestLinkPositionStorageAndSnapshotPropagation(t *testing.T) {
 	if err := s.InsertLinks(ctx, []LinkRow{want}); err != nil {
 		t.Fatalf("inserting link: %v", err)
 	}
+	if err := s.InsertPages(ctx, []PageRow{{CrawlSessionID: deltaID, URL: want.SourceURL, StatusCode: 200, CrawledAt: want.CrawledAt}}); err != nil {
+		t.Fatal(err)
+	}
 
 	filters := []ParsedFilter{{Def: LinkFilters["landmark"], Value: "nav"}}
 	got, err := s.InternalLinksPaginated(ctx, deltaID, 10, 0, filters, ParseSort("depth", "desc", LinkSortColumns))

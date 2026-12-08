@@ -70,6 +70,20 @@ CREATE TABLE IF NOT EXISTS crawlobserver.pages (
     schema_types Array(String),
     page_created_at Nullable(DateTime64(3, 'UTC')),
     page_modified_at Nullable(DateTime64(3, 'UTC')),
+    page_modified_source LowCardinality(String) DEFAULT 'unknown',
+    page_modified_precision LowCardinality(String) DEFAULT 'unknown',
+    page_modified_provenance String DEFAULT '',
+    sitemap_eligibility_state LowCardinality(String) DEFAULT 'unknown',
+    sitemap_eligibility_reason LowCardinality(String) DEFAULT 'legacy_unknown',
+    sitemap_eligibility_source_session_id String DEFAULT '',
+    sitemap_eligibility_policy_json String DEFAULT '',
+    sitemap_eligibility_policy_hash String DEFAULT '',
+    outcome_source_session_id String DEFAULT '',
+    sitemap_observation_cohort_id String DEFAULT '',
+    outcome_observed_at DateTime64(3, 'UTC') DEFAULT toDateTime64('1970-01-01 00:00:00', 3, 'UTC'),
+    outcome_status_code UInt16 DEFAULT 0,
+    outcome_final_status_code UInt16 DEFAULT 0,
+    requested_url String DEFAULT '',
     headers Map(String, String),
     redirect_chain Array(Tuple(url String, status_code UInt16)),
     body_size UInt64,
@@ -190,6 +204,76 @@ CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_urls (
 ORDER BY (crawl_session_id, sitemap_url, loc)
 `
 
+// These audit tables are additive. Legacy sessions remain absent from the
+// observation table and must be read as trust=unknown rather than backfilled.
+const CreateSitemapObservations = `
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_observations (
+    crawl_session_id UUID,
+    source_session_id String DEFAULT '',
+    trust LowCardinality(String) DEFAULT 'unknown',
+    reason_code String DEFAULT 'legacy_unknown',
+    reason_detail String DEFAULT '',
+    valid_empty Bool DEFAULT false,
+    root_sitemap_urls Array(String) DEFAULT [],
+    attempted_documents UInt32 DEFAULT 0,
+    succeeded_documents UInt32 DEFAULT 0,
+    failed_documents UInt32 DEFAULT 0,
+    observed_entries UInt64 DEFAULT 0,
+    observed_identities UInt64 DEFAULT 0,
+    started_at Nullable(DateTime64(3, 'UTC')),
+    fetched_at DateTime64(3, 'UTC'),
+    finished_at Nullable(DateTime64(3, 'UTC')),
+    persistence_status LowCardinality(String) DEFAULT '',
+    schema_version UInt16 DEFAULT 1
+) ENGINE = ReplacingMergeTree(fetched_at)
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id)
+`
+
+const CreateSitemapURLEvidence = `
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_url_evidence (
+    crawl_session_id UUID,
+    source_session_id String DEFAULT '',
+    identity_key String,
+    identity_kind LowCardinality(String),
+    source_sitemap_url String,
+    entry_index UInt32,
+    has_loc_element Bool,
+    lexical_loc String CODEC(ZSTD(3)),
+    decoded_loc String CODEC(ZSTD(3)),
+    comparison_loc String,
+    normalized_url String,
+    normalization_error String,
+    match_provenance LowCardinality(String),
+    has_lastmod_element Bool,
+    lexical_lastmod String,
+    decoded_lastmod String,
+    comparison_lastmod String,
+    lastmod_classification LowCardinality(String),
+    changefreq String,
+    priority String,
+    recorded_at DateTime64(3, 'UTC'),
+    schema_version UInt16 DEFAULT 1
+) ENGINE = MergeTree()
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id, identity_key, source_sitemap_url, entry_index)
+`
+
+const CreateSitemapURLDispositions = `
+CREATE TABLE IF NOT EXISTS crawlobserver.sitemap_url_dispositions (
+    crawl_session_id UUID,
+    identity_key String,
+    revision UInt32,
+    state LowCardinality(String),
+    reason_code String,
+    source_session_id String,
+    observed_at DateTime64(3, 'UTC'),
+    schema_version UInt16 DEFAULT 1
+) ENGINE = ReplacingMergeTree(observed_at)
+PARTITION BY crawl_session_id
+ORDER BY (crawl_session_id, identity_key, revision)
+`
+
 // DDL for v2 tables partitioned by crawl_session_id.
 const CreatePagesV2 = `
 CREATE TABLE IF NOT EXISTS crawlobserver.pages_v2 (
@@ -227,6 +311,20 @@ CREATE TABLE IF NOT EXISTS crawlobserver.pages_v2 (
     schema_types Array(String),
 	page_created_at Nullable(DateTime64(3, 'UTC')),
 	page_modified_at Nullable(DateTime64(3, 'UTC')),
+    page_modified_source LowCardinality(String) DEFAULT 'unknown',
+    page_modified_precision LowCardinality(String) DEFAULT 'unknown',
+    page_modified_provenance String DEFAULT '',
+    sitemap_eligibility_state LowCardinality(String) DEFAULT 'unknown',
+    sitemap_eligibility_reason LowCardinality(String) DEFAULT 'legacy_unknown',
+    sitemap_eligibility_source_session_id String DEFAULT '',
+    sitemap_eligibility_policy_json String DEFAULT '',
+    sitemap_eligibility_policy_hash String DEFAULT '',
+    outcome_source_session_id String DEFAULT '',
+    sitemap_observation_cohort_id String DEFAULT '',
+    outcome_observed_at DateTime64(3, 'UTC') DEFAULT toDateTime64('1970-01-01 00:00:00', 3, 'UTC'),
+    outcome_status_code UInt16 DEFAULT 0,
+    outcome_final_status_code UInt16 DEFAULT 0,
+    requested_url String DEFAULT '',
     headers Map(String, String),
     redirect_chain Array(Tuple(url String, status_code UInt16)),
     body_size UInt64,
@@ -771,6 +869,7 @@ var Migrations = []Migration{
 	{Name: "create sitemaps", DDL: CreateSitemaps},
 	{Name: "create sitemap_urls", DDL: CreateSitemapURLs},
 	{Name: "alter pages v9 page dates", DDL: AlterPagesV9PageDates},
+	{Name: "alter pages sitemap provenance", DDL: AlterPagesSitemapProvenance},
 	{Name: "repartition by session_id", Fn: migrateRepartitionBySession},
 	{Name: "create gsc_analytics", DDL: CreateGSCAnalytics},
 	{Name: "create gsc_inspection", DDL: CreateGSCInspection},
@@ -810,6 +909,9 @@ var Migrations = []Migration{
 	{Name: "alter links v3 position", DDL: AlterLinksV3Position},
 	{Name: "create project_current_snapshots", DDL: CreateProjectCurrentSnapshots},
 	{Name: "create project_current_snapshot_deltas", DDL: CreateProjectCurrentSnapshotDeltas},
+	{Name: "create current snapshot server error evidence", DDL: CreateCurrentSnapshotServerErrors},
+	{Name: "create current snapshot server error observations", DDL: CreateCurrentSnapshotServerErrorObservations},
+	{Name: "create current snapshot delta preparations", DDL: CreateCurrentSnapshotDeltaPreparations},
 	{Name: "alter pages v10 static render diagnostics", DDL: AlterPagesV10StaticRenderDiagnostics},
 	{Name: "alter pages v11 pagerank evidence", DDL: AlterPagesV11PageRankEvidence},
 	{Name: "create pagerank evidence", DDL: CreatePageRankEvidence},
@@ -831,7 +933,22 @@ var Migrations = []Migration{
 	{Name: "create project current snapshot promotions", DDL: CreateProjectCurrentSnapshotPromotions},
 	{Name: "create project current snapshot promotions v2", DDL: CreateProjectCurrentSnapshotPromotionsV2},
 	{Name: "migrate project current snapshot promotions to v2", Fn: MigrateProjectCurrentSnapshotPromotionsV2},
+	{Name: "create sitemap observations", DDL: CreateSitemapObservations},
+	{Name: "add sitemap observation source session", DDL: AlterSitemapObservationSourceSession},
+	{Name: "create sitemap URL evidence", DDL: CreateSitemapURLEvidence},
+	{Name: "add sitemap URL evidence source session", DDL: AlterSitemapURLEvidenceSourceSession},
+	{Name: "create sitemap URL dispositions", DDL: CreateSitemapURLDispositions},
 }
+
+const AlterSitemapObservationSourceSession = `
+ALTER TABLE crawlobserver.sitemap_observations
+    ADD COLUMN IF NOT EXISTS source_session_id String DEFAULT '' AFTER crawl_session_id
+`
+
+const AlterSitemapURLEvidenceSourceSession = `
+ALTER TABLE crawlobserver.sitemap_url_evidence
+    ADD COLUMN IF NOT EXISTS source_session_id String DEFAULT '' AFTER crawl_session_id
+`
 
 const AlterSessionsV3 = `
 ALTER TABLE crawlobserver.crawl_sessions
@@ -887,6 +1004,24 @@ const AlterPagesV9PageDates = `
 ALTER TABLE crawlobserver.pages
     ADD COLUMN IF NOT EXISTS page_created_at Nullable(DateTime64(3, 'UTC')) AFTER schema_types,
     ADD COLUMN IF NOT EXISTS page_modified_at Nullable(DateTime64(3, 'UTC')) AFTER page_created_at
+`
+
+const AlterPagesSitemapProvenance = `
+ALTER TABLE crawlobserver.pages
+    ADD COLUMN IF NOT EXISTS page_modified_source LowCardinality(String) DEFAULT 'unknown' AFTER page_modified_at,
+    ADD COLUMN IF NOT EXISTS page_modified_precision LowCardinality(String) DEFAULT 'unknown' AFTER page_modified_source,
+    ADD COLUMN IF NOT EXISTS page_modified_provenance String DEFAULT '' AFTER page_modified_precision,
+    ADD COLUMN IF NOT EXISTS sitemap_eligibility_state LowCardinality(String) DEFAULT 'unknown' AFTER page_modified_provenance,
+    ADD COLUMN IF NOT EXISTS sitemap_eligibility_reason LowCardinality(String) DEFAULT 'legacy_unknown' AFTER sitemap_eligibility_state,
+    ADD COLUMN IF NOT EXISTS sitemap_eligibility_source_session_id String DEFAULT '' AFTER sitemap_eligibility_reason,
+    ADD COLUMN IF NOT EXISTS sitemap_eligibility_policy_json String DEFAULT '' AFTER sitemap_eligibility_source_session_id,
+    ADD COLUMN IF NOT EXISTS sitemap_eligibility_policy_hash String DEFAULT '' AFTER sitemap_eligibility_policy_json,
+    ADD COLUMN IF NOT EXISTS outcome_source_session_id String DEFAULT '' AFTER sitemap_eligibility_policy_hash,
+    ADD COLUMN IF NOT EXISTS sitemap_observation_cohort_id String DEFAULT '' AFTER outcome_source_session_id,
+    ADD COLUMN IF NOT EXISTS outcome_observed_at DateTime64(3, 'UTC') DEFAULT toDateTime64('1970-01-01 00:00:00', 3, 'UTC') AFTER sitemap_observation_cohort_id,
+    ADD COLUMN IF NOT EXISTS outcome_status_code UInt16 DEFAULT 0 AFTER outcome_observed_at,
+    ADD COLUMN IF NOT EXISTS outcome_final_status_code UInt16 DEFAULT 0 AFTER outcome_status_code,
+    ADD COLUMN IF NOT EXISTS requested_url String DEFAULT '' AFTER outcome_final_status_code
 `
 
 const AlterPagesV10StaticRenderDiagnostics = `

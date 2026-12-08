@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SEObserver/crawlobserver/internal/applog"
+	"golang.org/x/net/html/charset"
 )
 
 const maxSitemapSize = 10 * 1024 * 1024 // 10MB
@@ -47,13 +49,32 @@ type SitemapFailure struct {
 	Cause      *SitemapFailure    `json:"cause,omitempty"`
 }
 
+// SitemapObservationTrust describes whether a traversal can be used as a
+// complete observation. Unknown is reserved for callers that have no audit
+// record; fetcher results are complete, partial, or unavailable.
+type SitemapObservationTrust string
+
+const (
+	SitemapTrustUnknown     SitemapObservationTrust = "unknown"
+	SitemapTrustComplete    SitemapObservationTrust = "complete"
+	SitemapTrustPartial     SitemapObservationTrust = "partial"
+	SitemapTrustUnavailable SitemapObservationTrust = "unavailable"
+)
+
 // SitemapURL represents a single URL entry in a sitemap.
 type SitemapURL struct {
-	Loc        string `xml:"loc"`
-	RawLoc     string `xml:"-"`
-	LastMod    string `xml:"lastmod"`
-	ChangeFreq string `xml:"changefreq"`
-	Priority   string `xml:"priority"`
+	Loc               string `xml:"loc"`
+	RawLoc            string `xml:"-"`
+	DecodedLoc        string `xml:"-"`
+	TrimmedLoc        string `xml:"-"`
+	LexicalLoc        string `xml:"-"`
+	HasLocElement     bool   `xml:"-"`
+	LastMod           string `xml:"lastmod"`
+	DecodedLastMod    string `xml:"-"`
+	LexicalLastMod    string `xml:"-"`
+	HasLastModElement bool   `xml:"-"`
+	ChangeFreq        string `xml:"changefreq"`
+	Priority          string `xml:"priority"`
 }
 
 // SitemapLastMod is a strict, precision-aware W3C sitemap lastmod value.
@@ -153,12 +174,15 @@ type SitemapEntry struct {
 // true for a valid traversal even when the discovered urlsets contain no URLs.
 // A non-nil Failure means the observation must not be treated as fresh data.
 type SitemapObservation struct {
+	StartedAt     time.Time
 	FetchedAt     time.Time
+	FinishedAt    time.Time
 	Entries       []SitemapEntry
 	AttemptedURLs []string
 	URLCount      int
 	ValidEmpty    bool
 	Complete      bool
+	Trust         SitemapObservationTrust
 	Failure       *SitemapFailure
 }
 
@@ -242,7 +266,17 @@ func fetchSitemap(ctx context.Context, client *http.Client, sitemapURL, userAgen
 		return entry
 	}
 
-	typeName, err := sitemapType(body)
+	xmlBody, err := decodeSitemapXMLSource(body)
+	if err != nil {
+		entry.Failure = &SitemapFailure{
+			Kind:    SitemapFailureXML,
+			URL:     sitemapURL,
+			Message: err.Error(),
+		}
+		return entry
+	}
+
+	typeName, err := sitemapType(xmlBody)
 	if err != nil {
 		entry.Failure = &SitemapFailure{
 			Kind:    SitemapFailureXML,
@@ -256,7 +290,7 @@ func fetchSitemap(ctx context.Context, client *http.Client, sitemapURL, userAgen
 	case "index":
 		entry.Type = "index"
 		var idx xmlSitemapIndex
-		if err := xml.Unmarshal(body, &idx); err != nil {
+		if err := xml.Unmarshal(xmlBody, &idx); err != nil {
 			entry.Type = ""
 			entry.Failure = &SitemapFailure{
 				Kind:    SitemapFailureXML,
@@ -283,7 +317,7 @@ func fetchSitemap(ctx context.Context, client *http.Client, sitemapURL, userAgen
 	case "urlset":
 		entry.Type = "urlset"
 		var urlset xmlURLSet
-		if err := xml.Unmarshal(body, &urlset); err != nil {
+		if err := xml.Unmarshal(xmlBody, &urlset); err != nil {
 			entry.Type = ""
 			entry.Failure = &SitemapFailure{
 				Kind:    SitemapFailureXML,
@@ -292,21 +326,181 @@ func fetchSitemap(ctx context.Context, client *http.Client, sitemapURL, userAgen
 			}
 			return entry
 		}
-		for _, u := range urlset.URLs {
+		lexicalURLs, err := extractSitemapURLLexicalFields(xmlBody)
+		if err != nil {
+			entry.Type = ""
+			entry.Failure = &SitemapFailure{
+				Kind:    SitemapFailureXML,
+				URL:     sitemapURL,
+				Message: err.Error(),
+			}
+			return entry
+		}
+		for i, u := range urlset.URLs {
+			var lexical sitemapURLLexicalFields
+			if i < len(lexicalURLs) {
+				lexical = lexicalURLs[i]
+			}
 			// Loc is intentionally raw evidence. URL normalization belongs to the
-			// caller and must not rewrite literal path content here.
+			// caller and must not rewrite literal path content here. RawLoc keeps
+			// its legacy decoded-text meaning; LexicalLoc is the separate inner
+			// XML content (including entities/CDATA markup and whitespace).
 			entry.URLs = append(entry.URLs, SitemapURL{
-				Loc:        u.Loc,
-				RawLoc:     u.Loc,
-				LastMod:    strings.TrimSpace(u.LastMod),
-				ChangeFreq: strings.TrimSpace(u.ChangeFreq),
-				Priority:   strings.TrimSpace(u.Priority),
+				Loc:               u.Loc,
+				RawLoc:            u.Loc,
+				DecodedLoc:        u.Loc,
+				TrimmedLoc:        strings.TrimSpace(u.Loc),
+				LexicalLoc:        lexical.Loc,
+				HasLocElement:     lexical.HasLoc,
+				LastMod:           strings.TrimSpace(u.LastMod),
+				DecodedLastMod:    u.LastMod,
+				LexicalLastMod:    lexical.LastMod,
+				HasLastModElement: lexical.HasLastMod,
+				ChangeFreq:        strings.TrimSpace(u.ChangeFreq),
+				Priority:          strings.TrimSpace(u.Priority),
 			})
 		}
 	}
 
 	entry.Complete = true
 	return entry
+}
+
+const maxDecodedSitemapSize = maxSitemapSize * 4
+
+// decodeSitemapXMLSource converts a declared XML charset to UTF-8 before
+// parsing. Lexical evidence is then captured from this UTF-8 representation;
+// XML entity spelling and whitespace are retained, but it is not a byte-for-
+// byte copy of the fetched document when the source charset was non-UTF-8.
+func decodeSitemapXMLSource(body []byte) ([]byte, error) {
+	encodingLabel := declaredSitemapEncoding(body)
+	if encodingLabel != "" && !strings.EqualFold(encodingLabel, "utf-8") && !strings.EqualFold(encodingLabel, "utf8") {
+		encoding, _ := charset.Lookup(encodingLabel)
+		if encoding == nil {
+			return nil, fmt.Errorf("unsupported sitemap XML encoding %q", encodingLabel)
+		}
+		decoded, err := encoding.NewDecoder().Bytes(body)
+		if err != nil {
+			return nil, fmt.Errorf("decoding sitemap XML encoding %q: %w", encodingLabel, err)
+		}
+		if len(decoded) > maxDecodedSitemapSize {
+			return nil, fmt.Errorf("decoded sitemap exceeds %d byte limit", maxDecodedSitemapSize)
+		}
+		body = decoded
+	}
+
+	body = bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})
+	body = stripSitemapXMLDeclaration(body)
+	if !utf8.Valid(body) {
+		return nil, fmt.Errorf("sitemap XML is not valid UTF-8 and has no supported encoding declaration")
+	}
+	return body, nil
+}
+
+func declaredSitemapEncoding(body []byte) string {
+	switch {
+	case bytes.HasPrefix(body, []byte{0xff, 0xfe}) || len(body) >= 4 && body[0] == '<' && body[1] == 0 && body[2] == '?' && body[3] == 0:
+		return "utf-16le"
+	case bytes.HasPrefix(body, []byte{0xfe, 0xff}) || len(body) >= 4 && body[0] == 0 && body[1] == '<' && body[2] == 0 && body[3] == '?':
+		return "utf-16be"
+	}
+
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	var label string
+	decoder.CharsetReader = func(encoding string, input io.Reader) (io.Reader, error) {
+		label = encoding
+		return input, nil
+	}
+	_, _ = decoder.Token()
+	return label
+}
+
+func stripSitemapXMLDeclaration(body []byte) []byte {
+	const prefix = "<?xml"
+	if !bytes.HasPrefix(body, []byte(prefix)) || len(body) <= len(prefix) {
+		return body
+	}
+	next := body[len(prefix)]
+	if next != ' ' && next != '\t' && next != '\r' && next != '\n' {
+		return body
+	}
+	if end := bytes.Index(body, []byte("?>")); end >= 0 {
+		return body[end+2:]
+	}
+	return body
+}
+
+type sitemapURLLexicalFields struct {
+	Loc        string
+	LastMod    string
+	HasLoc     bool
+	HasLastMod bool
+}
+
+// extractSitemapURLLexicalFields records the XML content between direct child
+// loc/lastmod tags, before entity decoding. The document size limit bounds the
+// scanned source and the total lexical output.
+func extractSitemapURLLexicalFields(body []byte) ([]sitemapURLLexicalFields, error) {
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	var path []string
+	var results []sitemapURLLexicalFields
+	var current *sitemapURLLexicalFields
+	var activeField string
+	fieldStart, fieldDepth, previousOffset := 0, 0, 0
+
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return results, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		tokenStart := previousOffset
+		switch value := token.(type) {
+		case xml.StartElement:
+			name := value.Name.Local
+			if len(path) == 1 && path[0] == "urlset" && name == "url" {
+				current = &sitemapURLLexicalFields{}
+			}
+			if current != nil && len(path) == 2 && path[0] == "urlset" && path[1] == "url" {
+				if name == "loc" || name == "lastmod" {
+					activeField = name
+					fieldStart = int(decoder.InputOffset())
+					fieldDepth = len(path) + 1
+					if name == "loc" {
+						current.HasLoc = true
+					} else {
+						current.HasLastMod = true
+					}
+				}
+			}
+			path = append(path, name)
+		case xml.EndElement:
+			name := value.Name.Local
+			if current != nil && activeField == name && len(path) == fieldDepth {
+				end := tokenStart
+				if fieldStart < 0 || end < fieldStart || end > len(body) {
+					return nil, fmt.Errorf("invalid lexical sitemap field offsets")
+				}
+				content := string(body[fieldStart:end])
+				if name == "loc" {
+					current.Loc = content
+				} else {
+					current.LastMod = content
+				}
+				activeField = ""
+			}
+			if current != nil && len(path) == 2 && path[0] == "urlset" && path[1] == "url" {
+				results = append(results, *current)
+				current = nil
+			}
+			if len(path) > 0 {
+				path = path[:len(path)-1]
+			}
+		}
+		previousOffset = int(decoder.InputOffset())
+	}
 }
 
 func sitemapType(body []byte) (string, error) {
@@ -370,7 +564,8 @@ func sitemapFailureForReadError(sitemapURL string, err error) *SitemapFailure {
 // compatibility discovery API below, it records enough status to reject a
 // partial tree as a fresh sitemap observation.
 func ObserveSitemaps(ctx context.Context, client *http.Client, userAgent string, sitemapURLs []string) SitemapObservation {
-	observation := SitemapObservation{FetchedAt: time.Now().UTC()}
+	startedAt := time.Now().UTC()
+	observation := SitemapObservation{StartedAt: startedAt, FetchedAt: startedAt}
 	type queuedSitemap struct {
 		url       string
 		parentURL string
@@ -378,6 +573,7 @@ func ObserveSitemaps(ctx context.Context, client *http.Client, userAgent string,
 
 	seen := make(map[string]bool)
 	queue := make([]queuedSitemap, 0, len(sitemapURLs))
+	succeededDocuments := 0
 	setFailure := func(failure *SitemapFailure) {
 		if observation.Failure == nil {
 			observation.Failure = failure
@@ -449,6 +645,7 @@ func ObserveSitemaps(ctx context.Context, client *http.Client, userAgent string,
 			}
 			continue
 		}
+		succeededDocuments++
 
 		observation.URLCount += len(entry.URLs)
 		if entry.Type != "index" {
@@ -461,6 +658,15 @@ func ObserveSitemaps(ctx context.Context, client *http.Client, userAgent string,
 
 	observation.Complete = observation.Failure == nil
 	observation.ValidEmpty = observation.Complete && observation.URLCount == 0
+	observation.FinishedAt = time.Now().UTC()
+	switch {
+	case observation.Complete:
+		observation.Trust = SitemapTrustComplete
+	case succeededDocuments > 0:
+		observation.Trust = SitemapTrustPartial
+	default:
+		observation.Trust = SitemapTrustUnavailable
+	}
 	return observation
 }
 

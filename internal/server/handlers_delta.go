@@ -64,6 +64,8 @@ type deltaCandidateResult struct {
 	baselineSitemapCount     int
 	sitemapRows              []storage.SitemapRow
 	sitemapURLRows           []storage.SitemapURLRow
+	sitemapAudit             *storage.SitemapObservationRow
+	sitemapEvidence          []storage.SitemapURLEvidenceRow
 	sitemapRefresh           *config.DeltaSitemapRefresh
 	sitemapSelection         *config.DeltaSitemapSelection
 	sitemapRobotsExcluded    map[string]struct{}
@@ -915,6 +917,8 @@ func (s *Server) buildDeltaCandidatesLocked(ctx context.Context, projectID strin
 	perSourceLimit := max(1, settings.MaxCandidatesPerRun)
 	var sitemapRows []storage.SitemapRow
 	var sitemapURLRows []storage.SitemapURLRow
+	var sitemapAudit *storage.SitemapObservationRow
+	var sitemapEvidence []storage.SitemapURLEvidenceRow
 	var sitemapRefresh *config.DeltaSitemapRefresh
 	var sitemapSelection *config.DeltaSitemapSelection
 	var sitemapCanaryURLs []string
@@ -938,6 +942,8 @@ func (s *Server) buildDeltaCandidatesLocked(ctx context.Context, projectID strin
 		robots = refreshed.robots
 		sitemapRows = refreshed.SitemapRows
 		sitemapURLRows = refreshed.SitemapURLRows
+		sitemapAudit = refreshed.SitemapAudit
+		sitemapEvidence = refreshed.SitemapEvidence
 		switch sitemapRefresh.Mode {
 		case deltaSitemapRefreshFresh:
 			selectionInput := deltaSitemapSelectionInput(projectID, lineage, sitemapRefresh, refreshed.SitemapURLRows, terms, settings, baseline)
@@ -966,6 +972,11 @@ func (s *Server) buildDeltaCandidatesLocked(ctx context.Context, projectID strin
 		case deltaSitemapRefreshSkipped:
 			heldPublicationReason = "Sitemap publication held: the sitemap refresh was not complete."
 		}
+	} else {
+		sitemapAudit = &storage.SitemapObservationRow{
+			Trust: storage.SitemapObservationUnavailable, ReasonCode: "sitemap_disabled",
+			FetchedAt: time.Now().UTC(), PersistenceStatus: "stored",
+		}
 	}
 	if settings.SourceManualQueue {
 		urls, err := s.keyStore.ListProjectDeltaManualURLs(projectID, perSourceLimit)
@@ -981,6 +992,15 @@ func (s *Server) buildDeltaCandidatesLocked(ctx context.Context, projectID strin
 			return nil, err
 		}
 		addSource("problem_pages", urls)
+	}
+	if pending, ok := s.store.(interface {
+		DeltaPendingServerErrorURLs(context.Context, string, int) ([]string, error)
+	}); ok && lineage.CurrentSessionID != "" {
+		urls, err := pending.DeltaPendingServerErrorURLs(ctx, lineage.CurrentSessionID, perSourceLimit)
+		if err != nil {
+			return nil, err
+		}
+		addSource(config.DeltaSourcePendingServerErrors, urls)
 	}
 	if settings.SourceGSC {
 		urls, err := s.store.DeltaGSCCandidateURLs(ctx, projectID, perSourceLimit)
@@ -1105,6 +1125,8 @@ func (s *Server) buildDeltaCandidatesLocked(ctx context.Context, projectID strin
 		baselineSitemapCount:     baselineSitemapCount,
 		sitemapRows:              sitemapRows,
 		sitemapURLRows:           sitemapURLRows,
+		sitemapAudit:             sitemapAudit,
+		sitemapEvidence:          sitemapEvidence,
 		sitemapRefresh:           cloneDeltaSitemapRefresh(sitemapRefresh),
 		sitemapSelection:         cloneDeltaSitemapSelection(sitemapSelection),
 		sitemapRobotsExcluded:    sitemapRobotsExcluded,
@@ -1311,6 +1333,11 @@ func (s *Server) deltaCrawlRequest(result *deltaCandidateResult) (crawler.CrawlR
 		maxPages = result.preview.LaunchLimit
 	}
 	projectID := result.settings.ProjectID
+	pressureSettings, err := s.projectPrimaryRequestPressureSettings(projectID)
+	if err != nil {
+		return crawler.CrawlRequest{}, err
+	}
+	pressureConfig := pressureSettings.ToConfig()
 	checkExternal := false
 	checkResources := cfg.Crawler.CheckPageResources == nil || *cfg.Crawler.CheckPageResources
 	retries := result.settings.RetryCount
@@ -1319,35 +1346,36 @@ func (s *Server) deltaCrawlRequest(result *deltaCandidateResult) (crawler.CrawlR
 	// policy.
 	discoveryBudget := 0
 	req := crawler.CrawlRequest{
-		Seeds:               result.urls,
-		SessionSeedURLs:     append([]string(nil), result.baseline.SeedURLs...),
-		MaxPages:            maxPages,
-		DiscoveryBudget:     &discoveryBudget,
-		MaxDepth:            result.settings.MaxDiscoveryDepth,
-		Workers:             cfg.Crawler.Workers,
-		Delay:               delay.String(),
-		StoreHTML:           cfg.Crawler.StoreHTML,
-		CrawlScope:          cfg.Crawler.CrawlScope,
-		ProjectID:           &projectID,
-		CheckExternalLinks:  &checkExternal,
-		ExternalLinkWorkers: cfg.Crawler.ExternalLinkWorkers,
-		UserAgent:           cfg.Crawler.UserAgent,
-		FetchSitemaps:       boolPtr(false),
-		CheckPageResources:  &checkResources,
-		ResourceWorkers:     cfg.Crawler.ResourceWorkers,
-		TLSProfile:          cfg.Crawler.TLSProfile,
-		JSRenderMode:        cfg.Crawler.JSRender.Mode,
-		JSRenderMaxPages:    cfg.Crawler.JSRender.MaxPages,
-		JSRenderTimeout:     cfg.Crawler.JSRender.PageTimeout.String(),
-		FollowJSLinks:       cfg.Crawler.FollowJSLinks,
-		SourceIP:            cfg.Crawler.SourceIP,
-		ForceIPv4:           cfg.Crawler.ForceIPv4,
-		ExtractorSetID:      cfg.Crawler.ExtractorSetID,
-		IgnoreRobots:        !result.settings.RespectRobotsTxt,
-		ExcludePatterns:     append([]string{}, result.settings.BlockedURLPatterns...),
-		MeasureCWV:          cfg.Crawler.MeasureCWV,
-		Label:               "Daily Delta Crawl",
-		DeltaPlannedPages:   len(result.urls),
+		Seeds:                  result.urls,
+		SessionSeedURLs:        append([]string(nil), result.baseline.SeedURLs...),
+		MaxPages:               maxPages,
+		DiscoveryBudget:        &discoveryBudget,
+		MaxDepth:               result.settings.MaxDiscoveryDepth,
+		Workers:                cfg.Crawler.Workers,
+		Delay:                  delay.String(),
+		StoreHTML:              cfg.Crawler.StoreHTML,
+		CrawlScope:             cfg.Crawler.CrawlScope,
+		ProjectID:              &projectID,
+		CheckExternalLinks:     &checkExternal,
+		ExternalLinkWorkers:    cfg.Crawler.ExternalLinkWorkers,
+		UserAgent:              cfg.Crawler.UserAgent,
+		FetchSitemaps:          boolPtr(false),
+		CheckPageResources:     &checkResources,
+		ResourceWorkers:        cfg.Crawler.ResourceWorkers,
+		TLSProfile:             cfg.Crawler.TLSProfile,
+		JSRenderMode:           cfg.Crawler.JSRender.Mode,
+		JSRenderMaxPages:       cfg.Crawler.JSRender.MaxPages,
+		JSRenderTimeout:        cfg.Crawler.JSRender.PageTimeout.String(),
+		FollowJSLinks:          cfg.Crawler.FollowJSLinks,
+		SourceIP:               cfg.Crawler.SourceIP,
+		ForceIPv4:              cfg.Crawler.ForceIPv4,
+		ExtractorSetID:         cfg.Crawler.ExtractorSetID,
+		IgnoreRobots:           !result.settings.RespectRobotsTxt,
+		ExcludePatterns:        append([]string{}, result.settings.BlockedURLPatterns...),
+		MeasureCWV:             cfg.Crawler.MeasureCWV,
+		Label:                  "Daily Delta Crawl",
+		DeltaPlannedPages:      len(result.urls),
+		PrimaryRequestPressure: &pressureConfig,
 		DeltaPlan: &config.DeltaPlanConfig{
 			BaselineSessionID:                   result.baseline.ID,
 			ConditionalRequestBaselineSessionID: result.baseline.ID,
@@ -1373,6 +1401,8 @@ func (s *Server) deltaCrawlRequest(result *deltaCandidateResult) (crawler.CrawlR
 		},
 		InitialSitemaps:              copySitemapRows(result.sitemapRows),
 		InitialSitemapURLs:           copySitemapURLRows(result.sitemapURLRows),
+		InitialSitemapAudit:          copySitemapAudit(result.sitemapAudit),
+		InitialSitemapEvidence:       append([]storage.SitemapURLEvidenceRow(nil), result.sitemapEvidence...),
 		RetryMaxRetries:              &retries,
 		RetryBackoffSeconds:          result.settings.RetryBackoffSeconds,
 		IncludeFooterLinksInPageRank: &result.settings.IncludeFooterLinksInPageRank,
@@ -1429,7 +1459,7 @@ func orderedDeltaCandidateSources(set map[string]struct{}) []string {
 	if len(set) == 0 {
 		return nil
 	}
-	order := []string{"manual_queue", DeltaSitemapSourceAdded, DeltaSitemapSourceLastModForward, DeltaSitemapSourcePendingUnpublished, DeltaSitemapSourceCanary, "sitemap_fresh", "sitemap_snapshot_fallback", "sitemap", "problem_pages", "stale_pages", "gsc", "discovered"}
+	order := []string{"manual_queue", config.DeltaSourcePendingServerErrors, DeltaSitemapSourceAdded, DeltaSitemapSourceLastModForward, DeltaSitemapSourcePendingUnpublished, DeltaSitemapSourceCanary, "sitemap_fresh", "sitemap_snapshot_fallback", "sitemap", "problem_pages", "stale_pages", "gsc", "discovered"}
 	out := make([]string, 0, len(set))
 	for _, source := range order {
 		if _, ok := set[source]; ok {

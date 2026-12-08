@@ -10,17 +10,18 @@ import (
 
 // Session represents a single crawl session lifecycle.
 type Session struct {
-	ID           string
-	StartedAt    time.Time
-	FinishedAt   time.Time
-	SeedURLs     []string
-	Config       *config.Config
-	Status       string
-	Pages        uint64
-	ProjectID    *string
-	Label        string
-	Stop         config.SessionStopMetadata
-	Finalization config.SessionFinalizationMetadata
+	ID                     string
+	StartedAt              time.Time
+	FinishedAt             time.Time
+	SeedURLs               []string
+	Config                 *config.Config
+	Status                 string
+	Pages                  uint64
+	ProjectID              *string
+	Label                  string
+	Stop                   config.SessionStopMetadata
+	Finalization           config.SessionFinalizationMetadata
+	PrimaryRequestPressure []config.PrimaryRequestPressureObservation
 }
 
 // NewSession creates a new crawl session.
@@ -41,6 +42,7 @@ func (s *Session) ToStorageRow() *storage.CrawlSession {
 		configJSON = config.WithSessionStopMetadata(configJSON, s.Stop)
 	}
 	configJSON = config.WithSessionFinalizationMetadata(configJSON, s.Finalization)
+	configJSON = config.WithSessionPrimaryRequestPressure(configJSON, s.PrimaryRequestPressure)
 	return &storage.CrawlSession{
 		ID:           s.ID,
 		StartedAt:    s.StartedAt,

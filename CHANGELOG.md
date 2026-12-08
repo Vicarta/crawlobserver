@@ -12,6 +12,12 @@ This is the initial open-source release of CrawlObserver by [SEObserver](https:/
   logs without requiring a ClickHouse restart.
 
 ### Fixed
+- Guard trusted Current Snapshot against single-session 5xx transitions and
+  aggregate spikes; publish Daily Delta through a separate verified candidate.
+- Bound primary HTTP request pressure per origin, including retry and redirect
+  hops, with independently configurable project cooldown and pacing.
+- Report sitemap availability, attempted coverage, and precision-aware lastmod
+  evidence without reinterpreting legacy sitemap coverage counts.
 - Quality Gate and Internal PageRank now consume the same versioned eligible-page
   population and durable PageRank evidence. Crawl completion waits for finalized
   evidence, while PageRank failures finish as `completed_with_errors` instead of

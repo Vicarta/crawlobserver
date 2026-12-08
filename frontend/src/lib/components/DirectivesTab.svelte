@@ -4,8 +4,17 @@
   import RobotsTab from './RobotsTab.svelte';
   import SitemapsTab from './SitemapsTab.svelte';
   import SitemapCoverageURLs from './SitemapCoverageURLs.svelte';
+  import SitemapAuditTable from './SitemapAuditTable.svelte';
 
-  let { sessionId, initialSubView = 'robots', onpushurl, onerror } = $props();
+  let {
+    sessionId,
+    initialSubView = 'robots',
+    initialFilters = {},
+    initialOffset = 0,
+    onpushurl,
+    onnavigate,
+    onerror,
+  } = $props();
 
   const ALL_SUB_VIEWS = [
     { id: 'robots', label: () => t('directives.robots') },
@@ -13,26 +22,29 @@
     { id: 'sitemap_only', label: () => t('directives.sitemapOnly') },
     { id: 'in_both', label: () => t('directives.inBoth') },
     { id: 'crawl_only', label: () => t('directives.crawlOnly') },
+    { id: 'audit', label: () => t('directives.audit') },
   ];
 
   let hasSitemaps = $state(true); // optimistic default
   let subView = $state(initialSubView);
 
   let visibleSubViews = $derived(
-    hasSitemaps ? ALL_SUB_VIEWS : ALL_SUB_VIEWS.filter((sv) => sv.id === 'robots'),
+    hasSitemaps
+      ? ALL_SUB_VIEWS
+      : ALL_SUB_VIEWS.filter((sv) => sv.id === 'robots' || sv.id === 'audit'),
   );
 
   // Check if sitemaps exist for this session
   getSitemaps(sessionId)
     .then((data) => {
       hasSitemaps = Array.isArray(data) && data.length > 0;
-      if (!hasSitemaps && subView !== 'robots') {
+      if (!hasSitemaps && subView !== 'robots' && subView !== 'audit') {
         subView = 'robots';
       }
     })
     .catch(() => {
       hasSitemaps = false;
-      if (subView !== 'robots') subView = 'robots';
+      if (subView !== 'robots' && subView !== 'audit') subView = 'robots';
     });
 
   function switchSubView(sv) {
@@ -62,6 +74,15 @@
     <SitemapCoverageURLs {sessionId} filter="in_both" onerror={(msg) => onerror?.(msg)} />
   {:else if subView === 'crawl_only'}
     <SitemapCoverageURLs {sessionId} filter="crawl_only" onerror={(msg) => onerror?.(msg)} />
+  {:else if subView === 'audit'}
+    <SitemapAuditTable
+      {sessionId}
+      {initialFilters}
+      {initialOffset}
+      {onpushurl}
+      {onnavigate}
+      onerror={(msg) => onerror?.(msg)}
+    />
   {/if}
 </div>
 

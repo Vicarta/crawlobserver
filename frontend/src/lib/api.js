@@ -376,6 +376,56 @@ export async function getAudit(sessionId) {
 }
 
 /**
+ * @typedef {Object} SitemapAuditFilters
+ * @property {'sitemap'|'crawl_only'} [universe]
+ * @property {string} [category]
+ * @property {string} [source]
+ * @property {string} [q]
+ * @property {string} [verdict]
+ * @property {string} [classification]
+ * @property {string} [lineage]
+ * @property {number|string} [status]
+ * @property {'url'|'category'} [sort]
+ * @property {'asc'|'desc'} [direction]
+ * @property {number} [limit]
+ * @property {number} [offset]
+ */
+
+/** @param {string} sessionId */
+export async function getSitemapAudit(sessionId) {
+  return fetchJSON(`/sessions/${encodeURIComponent(sessionId)}/sitemap-audit`);
+}
+
+/**
+ * @param {string} sessionId
+ * @param {SitemapAuditFilters} [filters]
+ * @returns {Promise<{rows: Object[], total: number, limit: number, offset: number}>}
+ */
+export async function getSitemapAuditRows(sessionId, filters = {}) {
+  const params = new URLSearchParams();
+  for (const key of [
+    'universe',
+    'category',
+    'source',
+    'q',
+    'verdict',
+    'classification',
+    'lineage',
+    'status',
+    'sort',
+    'direction',
+    'limit',
+    'offset',
+  ]) {
+    const value = filters[key];
+    if (value !== '' && value != null) params.set(key, String(value));
+  }
+  return fetchJSON(
+    `/sessions/${encodeURIComponent(sessionId)}/sitemap-audit/rows?${params.toString()}`,
+  );
+}
+
+/**
  * Returns page-level Core Web Vitals lab data and an unfiltered crawl summary.
  * @param {string} sessionId
  * @param {number} limit
@@ -823,6 +873,18 @@ export async function updateProjectDeltaSettings(projectId, settings) {
   });
 }
 
+export async function getProjectPrimaryRequestPressureSettings(projectId) {
+  return fetchJSON(`/projects/${projectId}/primary-request-pressure`);
+}
+
+export async function updateProjectPrimaryRequestPressureSettings(projectId, settings) {
+  return fetchJSON(`/projects/${projectId}/primary-request-pressure`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+}
+
 export async function getProjectPageRankRecomputeStatus(projectId) {
   return fetchJSON(`/projects/${projectId}/pagerank/recompute-status`);
 }
@@ -857,6 +919,10 @@ export async function addProjectDeltaManualURLs(projectId, urls) {
 
 export async function getProjectCurrentSnapshot(projectId) {
   return fetchJSON(`/projects/${projectId}/current-snapshot`);
+}
+
+export async function getCurrentSnapshotServerErrors(projectId, offset = 0) {
+  return fetchJSON(`/projects/${encodeURIComponent(projectId)}/current-snapshot/server-errors?limit=25&offset=${offset}`);
 }
 
 export async function getProjectQualitySettings(projectId) {

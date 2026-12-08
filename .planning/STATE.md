@@ -14,9 +14,12 @@ PLAN, VERIFICATION and SUMMARY for evidence and explicit limitations.
 See: `.planning/PROJECT.md` (updated 2026-05-29)
 
 **Core value:** A server operator can deploy, start, secure, verify, and recover CrawlObserver without guessing critical runtime steps.
-**Current focus:** Phase 25.5 passwordless email authentication is implemented,
-pushed, and deployed. The administrator migration invitation is pending human
-acceptance; Phase 26 remains planned and unchanged.
+**Current focus (2026-12-08):** Phase 27 authorization (`f0ec27a`) and Phase 28
+versioned evidence (`5f09eed`) are pushed and locally verified; live rollout is
+not verified. Phases 20 and 26 are undergoing combined validation because
+they both change Current Snapshot publication. The deployment host SSH agent
+has not supplied an identity. Phase 25.5 sign-in form is visible in production;
+human email-code sign-in acceptance is separate and not yet verified here.
 
 ## Current Status
 

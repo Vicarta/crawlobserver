@@ -4,6 +4,8 @@ import {
   getSessionsPaginated,
   getSession,
   getCoreWebVitals,
+  getSitemapAudit,
+  getSitemapAuditRows,
   getExternalLinks,
   getCurrentUser,
   requestLoginCode,
@@ -17,6 +19,8 @@ import {
   getSessionPageRankEvidence,
   reevaluateSessionQuality,
   getOperationalEmailHistory,
+  getProjectPrimaryRequestPressureSettings,
+  updateProjectPrimaryRequestPressureSettings,
   subscribeProgress,
   AUTH_EXPIRED_EVENT,
   AuthError,
@@ -512,5 +516,70 @@ describe('subscribeProgress', () => {
     es2.onerror();
     vi.advanceTimersByTime(1000);
     expect(MockEventSource).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('sitemap audit API', () => {
+  beforeEach(() => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      text: () => Promise.resolve(JSON.stringify({ rows: [], total: 0, limit: 100, offset: 0 })),
+    });
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('loads a session summary using an encoded session ID', async () => {
+    await getSitemapAudit('session / 1');
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/sessions/session%20%2F%201/sitemap-audit', {});
+  });
+
+  it('sends all active row filters, sorting, and pagination to the server', async () => {
+    await getSitemapAuditRows('session / 1', {
+      universe: 'sitemap',
+      category: 'missing_404_410',
+      source: 'https://example.test/sitemap.xml',
+      q: '/a b',
+      verdict: 'sitemap_stale',
+      classification: 'valid_date',
+      lineage: 'same_cohort',
+      status: 404,
+      sort: 'category',
+      direction: 'desc',
+      limit: 50,
+      offset: 100,
+    });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/sessions/session%20%2F%201/sitemap-audit/rows?universe=sitemap&category=missing_404_410&source=https%3A%2F%2Fexample.test%2Fsitemap.xml&q=%2Fa+b&verdict=sitemap_stale&classification=valid_date&lineage=same_cohort&status=404&sort=category&direction=desc&limit=50&offset=100',
+      {},
+    );
+  });
+});
+
+describe('project primary request pressure API', () => {
+  beforeEach(() => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      text: () => Promise.resolve(JSON.stringify({ max_in_flight_per_origin: 2, minimum_start_interval_ms: 0 })),
+    });
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('reads effective project settings', async () => {
+    const result = await getProjectPrimaryRequestPressureSettings('project-1');
+    expect(result.max_in_flight_per_origin).toBe(2);
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/projects/project-1/primary-request-pressure', {});
+  });
+
+  it('sends numeric millisecond fields when saving settings', async () => {
+    const settings = { minimum_start_interval_ms: 1250, initial_cooldown_ms: 5000 };
+    await updateProjectPrimaryRequestPressureSettings('project-1', settings);
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/projects/project-1/primary-request-pressure', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    });
   });
 });

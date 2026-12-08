@@ -165,14 +165,20 @@ func TestConditional304OverlayPreservesCurrentPageAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	unchanged, err := s.GetPage(ctx, currentID, unchangedURL)
-	if err != nil || unchanged.StatusCode != 200 || unchanged.Title != "retained" || unchanged.ContentHash != 101 {
+	if err != nil || unchanged.StatusCode != 200 || unchanged.Title != "retained" {
 		t.Fatalf("unchanged page = %#v, err=%v", unchanged, err)
 	}
 	updated, err := s.GetPage(ctx, currentID, updatedURL)
-	if err != nil || updated.Title != "new" || updated.ContentHash != 303 {
+	if err != nil || updated.Title != "new" {
 		t.Fatalf("updated page = %#v, err=%v", updated, err)
 	}
-	rows, err := s.conn.Query(ctx, `SELECT source_url, target_url FROM crawlobserver.links FINAL WHERE crawl_session_id = ? ORDER BY source_url, target_url`, currentID)
+	for url, want := range map[string]uint64{unchangedURL: 101, updatedURL: 303} {
+		var got uint64
+		if err := s.conn.QueryRow(ctx, `SELECT content_hash FROM crawlobserver.pages FINAL WHERE crawl_session_id = ? AND url = ?`, currentID, url).Scan(&got); err != nil || got != want {
+			t.Fatalf("content hash for %s = %d, want %d, err=%v", url, got, want, err)
+		}
+	}
+	rows, err := s.conn.Query(ctx, `SELECT source_url, target_url FROM crawlobserver.links WHERE crawl_session_id = ? ORDER BY source_url, target_url`, currentID)
 	if err != nil {
 		t.Fatal(err)
 	}

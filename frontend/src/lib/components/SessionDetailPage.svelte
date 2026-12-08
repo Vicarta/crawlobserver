@@ -236,7 +236,10 @@
       <DirectivesTab
         sessionId={session.ID}
         initialSubView={subView || 'robots'}
-        onpushurl={(u) => pushURL(u)}
+        {initialFilters}
+        {initialOffset}
+        onpushurl={(u, filters, offset) => pushURL(u, filters, offset)}
+        onnavigate={(url) => onnavigate?.(url)}
         onerror={(msg) => onerror?.(msg)}
       />
     {:else if tab === 'authority'}

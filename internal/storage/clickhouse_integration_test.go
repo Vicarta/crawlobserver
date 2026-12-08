@@ -12,8 +12,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/google/uuid"
 )
+
+type snapshotFaultConn struct {
+	driver.Conn
+	match func(string) bool
+	fault error
+}
+
+func (c snapshotFaultConn) Exec(ctx context.Context, query string, args ...any) error {
+	if c.match(query) {
+		return c.fault
+	}
+	return c.Conn.Exec(ctx, query, args...)
+}
 
 // testStore creates a Store connected to a local ClickHouse, runs migrations,
 // and returns it. Required integration gates fail rather than silently skip.
@@ -319,6 +333,40 @@ func TestCurrentSnapshotDeltaRetryFinalizesBindingWithoutReapplyingContent(t *te
 		ProjectID: projectID, SessionID: deltaID, EvaluationRevision: deltaEval, PageRankEvidenceRevision: deltaPR,
 		BaselineSessionID: baselineID, BaselineEvaluationRevision: baselineEval, EvaluatorRevision: "eval-v3", RulesRevision: "rules-v3",
 	}
+	const url = "https://example.test/same-page"
+	if err := s.InsertPages(ctx, []PageRow{
+		{CrawlSessionID: currentID, URL: url, StatusCode: 200, ContentType: "text/html", Title: "published", CrawledAt: now.Add(-time.Hour)},
+		{CrawlSessionID: deltaID, URL: url, StatusCode: 200, ContentType: "text/html", Title: "candidate", CrawledAt: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("injected transient ClickHouse failure")
+	for _, tc := range []struct {
+		name, query, extra string
+	}{
+		{"page overlay", "INSERT INTO crawlobserver.pages", "NOT has"},
+		{"link overlay", "ALTER TABLE crawlobserver.links DELETE", ""},
+		{"PageRank write", "SELECT * REPLACE", "new_pagerank"},
+		{"prepared evidence", "INSERT INTO crawlobserver.current_snapshot_delta_preparations", ""},
+		{"pointer commit", "INSERT INTO crawlobserver.project_current_snapshot_promotions_v2", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failing := Store{conn: snapshotFaultConn{Conn: s.conn, fault: fault, match: func(query string) bool {
+				return strings.Contains(query, tc.query) && strings.Contains(query, tc.extra)
+			}}}
+			if _, err := failing.PromoteDeltaToCurrentSnapshot(ctx, projectID, deltaID, baselineID, 14, 30, PageRankOptions{}, binding); !errors.Is(err, fault) {
+				t.Fatalf("expected failure, got %v", err)
+			}
+			published, err := s.GetProjectCurrentSnapshot(ctx, projectID)
+			if err != nil || published.CurrentSessionID != currentID || published.SnapshotRevision != initial.SnapshotRevision {
+				t.Fatalf("published pointer changed: %+v, %v", published, err)
+			}
+			page, err := s.GetPage(ctx, currentID, url)
+			if err != nil || page.Title != "published" {
+				t.Fatalf("published page changed: %+v, %v", page, err)
+			}
+		})
+	}
 	result, err := s.PromoteDeltaToCurrentSnapshot(ctx, projectID, deltaID, baselineID, 14, 30, PageRankOptions{}, binding)
 	if err != nil {
 		t.Fatalf("retry promotion: %v", err)
@@ -328,6 +376,9 @@ func TestCurrentSnapshotDeltaRetryFinalizesBindingWithoutReapplyingContent(t *te
 	}
 	if result.SnapshotRevision <= initial.SnapshotRevision {
 		t.Fatalf("snapshot revision did not advance: initial=%d result=%d", initial.SnapshotRevision, result.SnapshotRevision)
+	}
+	if result.CurrentSessionID == currentID {
+		t.Fatal("successful Delta unexpectedly mutated the published session in place")
 	}
 	if _, err := s.LatestPageRankEvidence(ctx, currentID); !errors.Is(err, ErrNoFinalizedPageRankEvidence) {
 		t.Fatalf("retry unexpectedly recomputed PageRank: %v", err)
@@ -385,10 +436,10 @@ func TestCurrentSnapshotDeltaRetryFinalizesBindingWithoutReapplyingContent(t *te
 	if _, _, err := s.ValidateProjectCurrentSnapshotBinding(ctx, *result); err != nil {
 		t.Fatalf("restored baseline predicate rejected: %v", err)
 	}
-	if err := s.copySessionForSnapshot(ctx, currentID, foldedID, CurrentBaselineSnapshotLabel, now.Add(time.Second)); err != nil {
+	if err := s.copySessionForSnapshot(ctx, result.CurrentSessionID, foldedID, CurrentBaselineSnapshotLabel, now.Add(time.Second)); err != nil {
 		t.Fatalf("create folded baseline: %v", err)
 	}
-	if err := s.copySessionForSnapshot(ctx, currentID, obsoleteID, CurrentBaselineSnapshotLabel, now.Add(time.Second)); err != nil {
+	if err := s.copySessionForSnapshot(ctx, result.CurrentSessionID, obsoleteID, CurrentBaselineSnapshotLabel, now.Add(time.Second)); err != nil {
 		t.Fatalf("create obsolete baseline: %v", err)
 	}
 	folded := *result

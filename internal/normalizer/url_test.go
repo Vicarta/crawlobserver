@@ -1,6 +1,7 @@
 package normalizer
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,62 @@ func TestNormalize(t *testing.T) {
 				t.Errorf("Normalize() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNormalizeAbsoluteHTTPURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{"default port and root", " HTTPS://EXAMPLE.COM:443 ", "https://example.com/", false},
+		{"relative URL", "/path", "", true},
+		{"bare host", "example.com/path", "", true},
+		{"non HTTP scheme", "ftp://example.com/file", "", true},
+		{"missing host", "https:///path", "", true},
+		{"empty", "  ", "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NormalizeAbsoluteHTTPURL(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("NormalizeAbsoluteHTTPURL() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("NormalizeAbsoluteHTTPURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildSitemapURLIdentity(t *testing.T) {
+	entity := BuildSitemapURLIdentity("https://example.com/a&b", "https://example.com/a&amp;b")
+	if entity.Kind != SitemapIdentityURL || entity.Provenance != SitemapProvenanceDecoded || entity.Key != "https://example.com/a&b" {
+		t.Fatalf("entity identity = %+v", entity)
+	}
+
+	normalized := BuildSitemapURLIdentity("https://EXAMPLE.com:443/a?z=1&a=2", "https://EXAMPLE.com:443/a?z=1&a=2")
+	if normalized.Kind != SitemapIdentityURL || normalized.Provenance != SitemapProvenanceNormalized || normalized.Key != "https://example.com/a?a=2&z=1" {
+		t.Fatalf("normalized identity = %+v", normalized)
+	}
+
+	invalid := BuildSitemapURLIdentity("example.com/path", "example.com/path")
+	if invalid.Kind != SitemapIdentityInvalid || invalid.Provenance != SitemapProvenanceInvalid || !strings.HasPrefix(invalid.Key, "invalid:sha256:") {
+		t.Fatalf("invalid identity = %+v", invalid)
+	}
+	if again := BuildSitemapURLIdentity("example.com/path", "example.com/path"); again.Key != invalid.Key {
+		t.Fatalf("invalid key changed between calls: %q != %q", invalid.Key, again.Key)
+	}
+	missing := BuildSitemapURLIdentityWithPresence("", "", false)
+	emptyLoc := BuildSitemapURLIdentityWithPresence("", "", true)
+	if missing.Key == emptyLoc.Key {
+		t.Fatalf("missing and empty loc evidence collided: %+v", missing)
+	}
+	if empty := BuildSitemapURLIdentity("", ""); empty.Key == "" || empty.Key == invalid.Key {
+		t.Fatalf("empty invalid identity = %+v", empty)
 	}
 }
 

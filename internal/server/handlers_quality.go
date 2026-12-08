@@ -105,6 +105,18 @@ func (s *Server) handleUpdateProjectQualitySettings(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if body.ServerErrorConfirmations != 0 && (body.ServerErrorConfirmations < 2 || body.ServerErrorConfirmations > 10) {
+		writeError(w, http.StatusBadRequest, "server_error_confirmations must be between 2 and 10")
+		return
+	}
+	if body.ServerErrorConfirmations == 0 {
+		current, err := s.keyStore.GetProjectQualitySettings(projectID)
+		if err != nil {
+			internalError(w, r, err)
+			return
+		}
+		body.ServerErrorConfirmations = current.ServerErrorConfirmations
+	}
 	body.ProjectID = projectID
 	settings, err := s.keyStore.SaveProjectQualitySettings(body)
 	if err != nil {
@@ -926,11 +938,12 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 		}
 		result.Findings = append(result.Findings, s.bindDeltaQualityBaseline(ctx, qs, sess, projectID, plan, &result, now)...)
 		current, err := qs.CrawlQualityMetrics(ctx, sess.ID, settings.PageRankTopN)
-		if err != nil {
+		if err != nil || current == nil {
 			result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "error", "delta_metrics_unavailable", "Daily Delta quality metrics could not be loaded.", "delta_metrics", 0, 1, 1, true, now))
 		} else {
 			result.Metrics["status_5xx"] = current.Status5xx
 			result.Metrics["status_404"] = current.Status404
+			addFinal5xxMetrics(result.Metrics, current, settings.DeltaStatus5xxPercent, settings.DeltaStatus5xxMinPages)
 		}
 		result.Findings = append(result.Findings, s.evaluateDeltaPromotionGate(ctx, qs, sess, projectID, *settings, current, now)...)
 		score := 90
@@ -964,13 +977,15 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 	}
 
 	current, err := qs.CrawlQualityMetrics(ctx, sess.ID, settings.PageRankTopN)
-	if err != nil {
-		return nil, err
+	if err != nil || current == nil {
+		return s.rejectFullCrawlWithMissingMetrics(ctx, qs, sess, *settings, result, "full_metrics_unavailable", now)
 	}
 	result.Metrics["html_pages"] = current.HTMLPages
 	result.Metrics["internal_links"] = current.InternalLinks
 	result.Metrics["status_404"] = current.Status404
 	result.Metrics["status_5xx"] = current.Status5xx
+	addFinal5xxMetrics(result.Metrics, current, settings.Status5xxPercent, settings.Status5xxMinDelta)
+	result.Findings = append(result.Findings, final5xxFindings(sess, projectID, current, settings.Status5xxPercent, settings.Status5xxMinDelta, false, now)...)
 	result.Metrics["noindex"] = current.Noindex
 	result.Metrics["redirects"] = current.Redirects
 	result.Metrics["canonical_mismatch"] = current.CanonicalMismatch
@@ -996,8 +1011,8 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 			result.BaselineEvaluationRevision = baselineQuality.EvaluationRevision
 		}
 		baselineMetrics, err := qs.CrawlQualityMetrics(ctx, baseline.ID, settings.PageRankTopN)
-		if err != nil {
-			return nil, err
+		if err != nil || baselineMetrics == nil {
+			return s.rejectFullCrawlWithMissingMetrics(ctx, qs, sess, *settings, result, "baseline_metrics_unavailable", now)
 		}
 		result.Findings = append(result.Findings, compareQualityMetrics(sess.ID, projectID, current, baselineMetrics, *settings, now)...)
 		result.Findings = append(result.Findings, s.evaluatePageRankOverlap(ctx, qs, sess.ID, projectID, baseline.ID, *settings, now)...)
@@ -1038,6 +1053,13 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 		result.Summary = "Crawl data is trusted."
 	}
 	return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+}
+
+func (s *Server) rejectFullCrawlWithMissingMetrics(ctx context.Context, qs qualityStorage, sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, result storage.CrawlQualityResult, code string, now time.Time) (*storage.CrawlQualityResult, error) {
+	result.Trusted, result.Status, result.Score = false, "untrusted", 0
+	result.Summary = "Full crawl is not eligible for promotion: required final quality metrics could not be read."
+	result.Findings = append(result.Findings, qualityFinding(sess.ID, result.ProjectID, "error", code, result.Summary, "", 0, 0, 0, true, now))
+	return s.finalizeQualityRevision(ctx, qs, sess, settings, &result)
 }
 
 func applyPageRankEvidence(result *storage.CrawlQualityResult, evidence *storage.PageRankEvidence) {
@@ -1095,6 +1117,7 @@ func (s *Server) currentQualityRulesRevision(projectID string) (string, error) {
 
 func canonicalQualityRulesRevision(settings apikeys.ProjectQualitySettings, canaries []apikeys.ProjectCanary) (string, error) {
 	settings.UpdatedAt = time.Time{}
+	settings.ServerErrorConfirmations = 0 // Publication policy, not a session evaluation rule.
 	canaries = append([]apikeys.ProjectCanary(nil), canaries...)
 	sort.Slice(canaries, func(i, j int) bool { return canaries[i].ID < canaries[j].ID })
 	for i := range canaries {
@@ -1209,12 +1232,16 @@ func (s *Server) reconcileCurrentSnapshotPromotion(ctx context.Context, qs quali
 	} else {
 		baselineID := result.BaselineSessionID
 		settings, settingsErr := s.keyStore.GetProjectDeltaSettings(projectID)
+		qualitySettings, qualitySettingsErr := s.keyStore.GetProjectQualitySettings(projectID)
 		if settingsErr != nil {
 			err = settingsErr
+		} else if qualitySettingsErr != nil {
+			err = qualitySettingsErr
 		} else if baselineID == "" {
 			err = fmt.Errorf("trusted baseline is unavailable")
 		} else {
 			opts := storage.PageRankOptions{IncludeFooterLinks: settings.IncludeFooterLinksInPageRank, FooterSelectors: append([]string(nil), settings.FooterSelectorPatterns...)}
+			event.ServerErrorConfirmations = qualitySettings.ServerErrorConfirmations
 			_, err = cs.PromoteDeltaToCurrentSnapshot(ctx, projectID, sess.ID, baselineID, settings.CurrentSnapshotMaxDeltas, settings.CurrentSnapshotBaselineIntervalDays, opts, event)
 		}
 	}
@@ -1233,6 +1260,17 @@ func (s *Server) reconcileCurrentSnapshotPromotion(ctx context.Context, qs quali
 			applog.Warnf("server", "quality promotion failed for session %s: %v", sess.ID, err)
 		}
 		return changed, failed, nil
+	}
+	if !result.IsFullCrawl {
+		event.Status = "applied"
+		event.OccurredAt = time.Now().UTC()
+		event.Detail = "current snapshot promotion applied"
+		changed, recorded, writeErr := recordQualityPromotion(ctx, qs, event)
+		if writeErr != nil {
+			applog.Warnf("server", "current snapshot published for %s; promotion audit write failed: %v", sess.ID, writeErr)
+			return true, &event, nil
+		}
+		return changed, recorded, nil
 	}
 	current, qualityErr := qs.GetCrawlQualityResult(ctx, sess.ID)
 	latestEvidence, evidenceErr := qs.LatestPageRankEvidence(ctx, sess.ID)
@@ -1363,16 +1401,7 @@ func (s *Server) evaluateDeltaPromotionGate(ctx context.Context, qs qualityStora
 			findings = append(findings, qualityFinding(sess.ID, projectID, "error", "delta_crawled_ratio_low", "Daily Delta crawled too small a share of the planned run to safely promote.", "delta_crawled_percent", percent, float64(planned), settings.DeltaMinCrawledPercent, true, now))
 		}
 	}
-	if current != nil && settings.DeltaStatus5xxPercent > 0 {
-		status5xx := float64(current.Status5xx)
-		minPages := float64(settings.DeltaStatus5xxMinPages)
-		if status5xx >= minPages && sess.PagesCrawled > 0 {
-			percent := status5xx / float64(sess.PagesCrawled) * 100
-			if percent >= settings.DeltaStatus5xxPercent {
-				findings = append(findings, qualityFinding(sess.ID, projectID, "error", "delta_status_5xx_high", "Daily Delta returned too many 5xx pages to safely update the current snapshot.", "delta_status_5xx_percent", percent, status5xx, settings.DeltaStatus5xxPercent, true, now))
-			}
-		}
-	}
+	findings = append(findings, final5xxFindings(sess, projectID, current, settings.DeltaStatus5xxPercent, settings.DeltaStatus5xxMinPages, true, now)...)
 	if settings.DeltaRequireCanaries {
 		canaries, err := s.keyStore.ListProjectCanaries(projectID)
 		if err != nil {
@@ -1382,6 +1411,36 @@ func (s *Server) evaluateDeltaPromotionGate(ctx context.Context, qs qualityStora
 		}
 	}
 	return findings
+}
+
+func addFinal5xxMetrics(dst map[string]any, metrics *storage.CrawlQualityMetrics, threshold float64, minimum int) {
+	dst["status_5xx_final_pages"] = metrics.FinalPages
+	dst["status_5xx_percent_threshold"] = threshold
+	dst["status_5xx_minimum_count"] = minimum
+	if metrics.FinalPages > 0 && metrics.Status5xx <= metrics.FinalPages {
+		dst["status_5xx_percent"] = 100 * float64(metrics.Status5xx) / float64(metrics.FinalPages)
+	}
+}
+
+func final5xxFindings(sess storage.CrawlSession, projectID string, metrics *storage.CrawlQualityMetrics, threshold float64, minimum int, delta bool, now time.Time) []storage.CrawlQualityFinding {
+	if metrics == nil {
+		return nil // The caller handles a failed metrics read.
+	}
+	if metrics.Status5xx > metrics.FinalPages || (metrics.FinalPages == 0 && sess.PagesCrawled > 0) {
+		return []storage.CrawlQualityFinding{qualityFinding(sess.ID, projectID, "error", "status_5xx_metrics_inconsistent", "Final HTTP status coverage is incomplete; this crawl cannot update the current snapshot.", "status_5xx_final_pages", float64(metrics.FinalPages), float64(sess.PagesCrawled), 0, true, now)}
+	}
+	if metrics.FinalPages == 0 || threshold <= 0 || metrics.Status5xx < uint64(max(minimum, 1)) {
+		return nil
+	}
+	percent := 100 * float64(metrics.Status5xx) / float64(metrics.FinalPages)
+	if percent < threshold {
+		return nil
+	}
+	code, message := "full_status_5xx_high", "Full crawl returned too many final 5xx pages to update the current snapshot."
+	if delta {
+		code, message = "delta_status_5xx_high", "Daily Delta returned too many 5xx pages to safely update the current snapshot."
+	}
+	return []storage.CrawlQualityFinding{qualityFinding(sess.ID, projectID, "error", code, message, "status_5xx_percent", percent, float64(metrics.Status5xx), threshold, true, now)}
 }
 
 func (s *Server) evaluateDeltaPlanGate(ctx context.Context, qs qualityStorage, sessionID, projectID string, plan *config.DeltaPlanConfig, settings apikeys.ProjectQualitySettings, now time.Time) []storage.CrawlQualityFinding {

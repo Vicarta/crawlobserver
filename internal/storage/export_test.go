@@ -486,8 +486,8 @@ func TestExportRecordConstants(t *testing.T) {
 	if RecordSitemapURL != "sitemap_url" {
 		t.Errorf("RecordSitemapURL = %q, want %q", RecordSitemapURL, "sitemap_url")
 	}
-	if ExportFormatVersion != 1 {
-		t.Errorf("ExportFormatVersion = %d, want 1", ExportFormatVersion)
+	if ExportFormatVersion != 2 {
+		t.Errorf("ExportFormatVersion = %d, want 2", ExportFormatVersion)
 	}
 }
 
@@ -520,5 +520,158 @@ func TestExportRecordJSONFieldNames(t *testing.T) {
 	}
 	if _, ok := raw["d"]; ok {
 		t.Error("d should be omitted when nil/empty")
+	}
+}
+
+func TestExportImportSitemapEvidenceAndLineage(t *testing.T) {
+	observedAt := time.Date(2026, 12, 8, 12, 30, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		typ   string
+		data  any
+		check func(t *testing.T, raw json.RawMessage)
+	}{
+		{
+			name: "observation",
+			typ:  RecordSitemapObservation,
+			data: exportSitemapObservation{
+				SourceSessionID: "source-cohort", Trust: SitemapObservationPartial,
+				ReasonCode: "partial_fetch", FetchedAt: observedAt,
+				PersistenceStatus: "stored", SchemaVersion: 1,
+			},
+			check: func(t *testing.T, raw json.RawMessage) {
+				var exported exportSitemapObservation
+				if err := json.Unmarshal(raw, &exported); err != nil {
+					t.Fatal(err)
+				}
+				imported := sitemapObservationFromExport("new-owner", &exported)
+				if imported.CrawlSessionID != "new-owner" || imported.SourceSessionID != "source-cohort" {
+					t.Fatalf("owner/source = %q/%q, want new-owner/source-cohort", imported.CrawlSessionID, imported.SourceSessionID)
+				}
+				if imported.Trust != SitemapObservationPartial || imported.ReasonCode != "partial_fetch" || !imported.FetchedAt.Equal(observedAt) {
+					t.Fatalf("observation evidence was not preserved: %+v", imported)
+				}
+			},
+		},
+		{
+			name: "url evidence",
+			typ:  RecordSitemapEvidence,
+			data: exportSitemapEvidence{
+				SourceSessionID: "source-cohort", IdentityKey: "https://example.test/a/b",
+				IdentityKind: SitemapIdentityValid, SourceSitemapURL: "https://example.test/sitemap.xml",
+				EntryIndex: 3, HasLocElement: true, LexicalLoc: "https://example.test/a%2Fb",
+				DecodedLoc: "https://example.test/a/b", MatchProvenance: SitemapMatchDecoded,
+				HasLastModElement: true, LexicalLastMod: "2026-11-30", DecodedLastMod: "2026-11-30",
+				LastModClassification: SitemapLastModValidDate, RecordedAt: observedAt, SchemaVersion: 1,
+			},
+			check: func(t *testing.T, raw json.RawMessage) {
+				var exported exportSitemapEvidence
+				if err := json.Unmarshal(raw, &exported); err != nil {
+					t.Fatal(err)
+				}
+				imported := sitemapEvidenceFromExport("new-owner", &exported)
+				if imported.CrawlSessionID != "new-owner" || imported.SourceSessionID != "source-cohort" {
+					t.Fatalf("owner/source = %q/%q, want new-owner/source-cohort", imported.CrawlSessionID, imported.SourceSessionID)
+				}
+				if imported.LexicalLoc != "https://example.test/a%2Fb" || imported.DecodedLoc != "https://example.test/a/b" || imported.MatchProvenance != SitemapMatchDecoded {
+					t.Fatalf("URL evidence was not preserved: %+v", imported)
+				}
+				if imported.LexicalLastMod != "2026-11-30" || imported.LastModClassification != SitemapLastModValidDate {
+					t.Fatalf("lastmod evidence was not preserved: %+v", imported)
+				}
+			},
+		},
+		{
+			name: "disposition",
+			typ:  RecordSitemapDisposition,
+			data: exportSitemapDisposition{
+				IdentityKey: "https://example.test/a", Revision: 2, State: SitemapDispositionAttempted,
+				ReasonCode: "fetched", SourceSessionID: "source-cohort", ObservedAt: observedAt, SchemaVersion: 1,
+			},
+			check: func(t *testing.T, raw json.RawMessage) {
+				var exported exportSitemapDisposition
+				if err := json.Unmarshal(raw, &exported); err != nil {
+					t.Fatal(err)
+				}
+				imported := sitemapDispositionFromExport("new-owner", &exported)
+				if imported.CrawlSessionID != "new-owner" || imported.SourceSessionID != "source-cohort" {
+					t.Fatalf("owner/source = %q/%q, want new-owner/source-cohort", imported.CrawlSessionID, imported.SourceSessionID)
+				}
+				if imported.State != SitemapDispositionAttempted || imported.Revision != 2 || imported.ReasonCode != "fetched" {
+					t.Fatalf("disposition was not preserved: %+v", imported)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			line, err := json.Marshal(exportRecord{Type: tt.typ, Version: ExportFormatVersion, Data: data})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record exportRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Type != tt.typ || record.Version != ExportFormatVersion {
+				t.Fatalf("record header = %q/v%d", record.Type, record.Version)
+			}
+			tt.check(t, record.Data)
+		})
+	}
+}
+
+func TestLegacyImportPageProvenanceAndUnknownObservation(t *testing.T) {
+	modifiedAt := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	observedAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	page := exportPage{
+		URL: "https://example.test/page", PageModifiedAt: &modifiedAt,
+		PageModifiedSource: "http_last_modified", PageModifiedPrecision: "datetime",
+		PageModifiedProvenance:  "last_modified_header",
+		SitemapEligibilityState: "eligible", SitemapEligibilityReason: "same_origin",
+		SitemapEligibilitySourceSessionID: "eligibility-cohort",
+		SitemapEligibilityPolicyJSON:      `{"same_origin":true}`, SitemapEligibilityPolicyHash: "policy-hash",
+		OutcomeSourceSessionID: "outcome-cohort", SitemapObservationCohortID: "observation-cohort",
+		OutcomeObservedAt: &observedAt, OutcomeStatusCode: 301, OutcomeFinalStatusCode: 404,
+		RequestedURL: "https://example.test/old", CrawledAt: observedAt,
+	}
+	data, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded exportPage
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	imported := pageFromExport("new-owner", &decoded)
+	if imported.CrawlSessionID != "new-owner" || imported.OutcomeSourceSessionID != "outcome-cohort" || imported.SitemapObservationCohortID != "observation-cohort" {
+		t.Fatalf("page owner/cohorts were not remapped/preserved: %+v", imported)
+	}
+	if imported.PageModifiedSource != page.PageModifiedSource || imported.PageModifiedPrecision != page.PageModifiedPrecision || imported.PageModifiedProvenance != page.PageModifiedProvenance {
+		t.Fatalf("page modified provenance was not preserved: %+v", imported)
+	}
+	if imported.SitemapEligibilityState != "eligible" || imported.SitemapEligibilitySourceSessionID != "eligibility-cohort" || imported.SitemapEligibilityPolicyHash != "policy-hash" {
+		t.Fatalf("eligibility provenance was not preserved: %+v", imported)
+	}
+	if imported.OutcomeStatusCode != 301 || imported.OutcomeFinalStatusCode != 404 || imported.RequestedURL != page.RequestedURL || !imported.OutcomeObservedAt.Equal(observedAt) {
+		t.Fatalf("outcome evidence was not preserved: %+v", imported)
+	}
+
+	legacyPage := pageFromExport("legacy-import", &exportPage{CrawledAt: observedAt})
+	if legacyPage.PageModifiedSource != "unknown" || legacyPage.PageModifiedPrecision != "unknown" {
+		t.Fatalf("legacy page date provenance = %q/%q, want unknown/unknown", legacyPage.PageModifiedSource, legacyPage.PageModifiedPrecision)
+	}
+	if legacyPage.SitemapEligibilityState != "unknown" || legacyPage.SitemapEligibilityReason != "legacy_unknown" || !legacyPage.OutcomeObservedAt.Equal(observedAt) {
+		t.Fatalf("legacy page fallback should remain explicitly unknown: %+v", legacyPage)
+	}
+
+	legacyObservation := legacyUnknownSitemapObservation("legacy-import", time.Time{}, observedAt)
+	if legacyObservation.CrawlSessionID != "legacy-import" || legacyObservation.Trust != SitemapObservationUnknown || legacyObservation.ReasonCode != "legacy_unknown" || legacyObservation.PersistenceStatus != "stored" || !legacyObservation.FetchedAt.Equal(observedAt) {
+		t.Fatalf("legacy observation should be explicit and unknown: %+v", legacyObservation)
 	}
 }
