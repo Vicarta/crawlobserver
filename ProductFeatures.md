@@ -1,6 +1,6 @@
 # CrawlObserver: каталог функціональності
 
-Актуальність: 2026-11-13.
+Актуальність: 2026-12-08.
 
 Цей файл є канонічним каталогом фактично реалізованої функціональності
 CrawlObserver. Він описує можливості продукту на рівні користувацьких сценаріїв,
@@ -730,6 +730,14 @@ shared rendered metadata shell diagnostics без site-specific правил.
   `GET /api/sessions/{id}/structured-data` зберігає попередній контракт.
 - Readback API для current/immutable quality history і PageRank evidence, а
   також admin-only idempotent quality re-evaluation із typed conflict response.
+- Versioned read-only external evidence API `GET /api/v1/projects/{projectId}/current-snapshot`,
+  `GET /api/v1/projects/{projectId}/sessions/{sessionId}/quality` та
+  `GET /api/v1/projects/{projectId}/sessions/{sessionId}/pagerank/evidence`.
+  Використовує project/session authorization, повертає лише typed lineage,
+  numeric і enum поля; відсутній або неготовий evidence має безпечний
+  `not_ready` стан. Current Snapshot GET перевіряє лише вже опублікований
+  binding і не імпортує, не створює та не відновлює його. OpenAPI 3.1 / JSON
+  Schema: `docs/openapi/crawlobserver-v1.json`; unversioned routes не змінені.
 - Health і server-info endpoints.
 - Server-side pagination, filtering та sorting для великих datasets.
 - Text exclusion filter через leading `!`.

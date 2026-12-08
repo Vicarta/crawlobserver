@@ -1,0 +1,257 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "CrawlObserver External Evidence API",
+    "version": "1.0.0",
+    "description": "Authenticated, project-scoped read-only evidence projections."
+  },
+  "paths": {
+    "/api/v1/projects/{projectId}/current-snapshot": {
+      "get": {
+        "operationId": "getCurrentSnapshotEvidenceV1",
+        "security": [{ "ApiKey": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ProjectId" }],
+        "responses": {
+          "200": {
+            "description": "Published snapshot evidence or a safe not-ready state.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CurrentSnapshotResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "501": { "$ref": "#/components/responses/Unavailable" },
+          "503": { "$ref": "#/components/responses/NotReady" }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/sessions/{sessionId}/quality": {
+      "get": {
+        "operationId": "getQualityEvidenceV1",
+        "security": [{ "ApiKey": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectId" },
+          { "$ref": "#/components/parameters/SessionId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Published quality evidence or a safe not-ready state.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QualityResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "501": { "$ref": "#/components/responses/Unavailable" },
+          "503": { "$ref": "#/components/responses/NotReady" }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/sessions/{sessionId}/pagerank/evidence": {
+      "get": {
+        "operationId": "getPageRankEvidenceV1",
+        "security": [{ "ApiKey": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectId" },
+          { "$ref": "#/components/parameters/SessionId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Finalized PageRank evidence or a safe not-ready state.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageRankResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "501": { "$ref": "#/components/responses/Unavailable" },
+          "503": { "$ref": "#/components/responses/NotReady" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKey": { "type": "apiKey", "in": "header", "name": "X-API-Key" }
+    },
+    "parameters": {
+      "ProjectId": { "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } },
+      "SessionId": { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string" } }
+    },
+    "responses": {
+      "Unauthorized": { "description": "Authentication is required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Forbidden": { "description": "The credential cannot access the requested project.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotFound": { "description": "The session does not exist in the requested project.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "InternalError": { "description": "The evidence could not be read.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Unavailable": { "description": "The evidence storage is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "RateLimited": { "description": "Too many requests.", "headers": { "Retry-After": { "schema": { "type": "integer", "minimum": 1 } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotReady": { "description": "The server is starting up.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      },
+      "CurrentSnapshotResponse": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/CurrentSnapshotReady" },
+          { "$ref": "#/components/schemas/CurrentSnapshotNotReady" }
+        ]
+      },
+      "CurrentSnapshotReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "snapshot"],
+        "properties": {
+          "status": { "const": "ready" },
+          "project_id": { "type": "string" },
+          "snapshot": { "$ref": "#/components/schemas/CurrentSnapshot" }
+        }
+      },
+      "CurrentSnapshotNotReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "reason"],
+        "properties": {
+          "status": { "const": "not_ready" },
+          "project_id": { "type": "string" },
+          "reason": { "enum": ["missing", "binding_invalid"] }
+        }
+      },
+      "CurrentSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision", "source_session_id", "source_started_at", "content_watermark_session_id",
+          "content_watermark_started_at", "current_session_id", "baseline_session_id",
+          "quality_baseline_session_id", "quality_evaluation_revision", "baseline_quality_evaluation_revision",
+          "pagerank_evidence_revision", "quality_promotion_status", "baseline_created_at", "delta_count", "updated_at"
+        ],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "source_session_id": { "type": "string" },
+          "source_started_at": { "type": "string", "format": "date-time" },
+          "content_watermark_session_id": { "type": "string" },
+          "content_watermark_started_at": { "type": "string", "format": "date-time" },
+          "current_session_id": { "type": "string" },
+          "baseline_session_id": { "type": "string" },
+          "quality_baseline_session_id": { "type": "string" },
+          "quality_evaluation_revision": { "type": "string" },
+          "baseline_quality_evaluation_revision": { "type": "string" },
+          "pagerank_evidence_revision": { "type": "string" },
+          "quality_promotion_status": { "const": "applied" },
+          "baseline_created_at": { "type": "string", "format": "date-time" },
+          "last_delta_session_id": { "type": "string" },
+          "delta_count": { "type": "integer", "minimum": 0 },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "QualityResponse": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/QualityReady" },
+          { "$ref": "#/components/schemas/QualityNotReady" }
+        ]
+      },
+      "QualityReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "session_id", "quality"],
+        "properties": {
+          "status": { "const": "ready" },
+          "project_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "quality": { "$ref": "#/components/schemas/Quality" }
+        }
+      },
+      "QualityNotReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "session_id", "reason"],
+        "properties": {
+          "status": { "const": "not_ready" },
+          "project_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "reason": { "enum": ["missing", "binding_invalid"] }
+        }
+      },
+      "Quality": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "evaluation_revision", "baseline_session_id", "pagerank_evidence_revision", "status", "score",
+          "trusted", "stale", "is_full_crawl", "pagerank_eligible_pages", "pagerank_positive_pages",
+          "pagerank_zero_pages", "finding_count", "evaluated_at"
+        ],
+        "properties": {
+          "evaluation_revision": { "type": "string" },
+          "baseline_session_id": { "type": "string" },
+          "baseline_evaluation_revision": { "type": "string" },
+          "pagerank_evidence_revision": { "type": "string" },
+          "status": { "enum": ["trusted", "warning", "untrusted"] },
+          "score": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "trusted": { "type": "boolean" },
+          "stale": { "type": "boolean" },
+          "is_full_crawl": { "type": "boolean" },
+          "pagerank_eligible_pages": { "type": "integer", "minimum": 0 },
+          "pagerank_positive_pages": { "type": "integer", "minimum": 0 },
+          "pagerank_zero_pages": { "type": "integer", "minimum": 0 },
+          "finding_count": { "type": "integer", "minimum": 0 },
+          "evaluated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PageRankResponse": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/PageRankReady" },
+          { "$ref": "#/components/schemas/PageRankNotReady" }
+        ]
+      },
+      "PageRankReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "session_id", "evidence"],
+        "properties": {
+          "status": { "const": "ready" },
+          "project_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "evidence": { "$ref": "#/components/schemas/PageRankEvidence" }
+        }
+      },
+      "PageRankNotReady": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "project_id", "session_id", "reason"],
+        "properties": {
+          "status": { "const": "not_ready" },
+          "project_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "reason": { "enum": ["missing", "not_finalized", "unsupported_version"] }
+        }
+      },
+      "PageRankEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision", "event_sequence", "state", "algorithm_version", "graph_page_count",
+          "eligible_page_count", "positive_page_count", "zero_page_count", "occurred_at"
+        ],
+        "properties": {
+          "revision": { "type": "string" },
+          "predecessor_id": { "type": "string" },
+          "event_sequence": { "type": "integer", "minimum": 0 },
+          "state": { "const": "finalized" },
+          "algorithm_version": { "enum": ["pagerank-v1"] },
+          "graph_page_count": { "type": "integer", "minimum": 0 },
+          "eligible_page_count": { "type": "integer", "minimum": 0 },
+          "positive_page_count": { "type": "integer", "minimum": 0 },
+          "zero_page_count": { "type": "integer", "minimum": 0 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  }
+}

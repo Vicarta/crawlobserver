@@ -237,6 +237,38 @@ Use this endpoint when the ID is a `Current Snapshot` or `Current Baseline Snaps
 Those synthetic snapshots are intentionally omitted from `GET /sessions` but remain
 available for direct reads when the caller has access to the owning project.
 
+## Versioned External Evidence
+
+Versioned evidence endpoints require an authenticated key with access to the
+project in the path. A read-only project key is sufficient. These endpoints
+return fixed projections rather than internal quality/PageRank records:
+
+```text
+GET /api/v1/projects/{project_id}/current-snapshot
+GET /api/v1/projects/{project_id}/sessions/{session_id}/quality
+GET /api/v1/projects/{project_id}/sessions/{session_id}/pagerank/evidence
+```
+
+Contract: [`crawlobserver-v1.json`](openapi/crawlobserver-v1.json), OpenAPI
+3.1.0 with JSON Schema 2020-12. The schemas reject unspecified properties.
+Quality exposes revision lineage, bounded status values, counts, score, and
+timestamp; PageRank exposes revision lineage, a bounded state, counts, and
+timestamp. Both omit freeform summaries, metrics maps, findings, failure text,
+raw configuration, graph fingerprints, and query identities.
+
+Each response has `status: ready` with the corresponding typed evidence, or
+`status: not_ready` with a fixed `reason` enum. A missing Current Snapshot
+returns `not_ready` and does not initialize or repair one. An inconsistent or
+stale snapshot binding returns only `not_ready`; use the established
+unversioned route only if its richer diagnostic response is needed. Quality
+can be `ready` while its own `trusted` value is false or `stale` is true, so
+consumers must check those fields before using the crawl as a baseline.
+PageRank is `ready` only for finalized `pagerank-v1` evidence. A newer, unsupported
+algorithm returns `not_ready` with `unsupported_version`. These reads never
+write, import, or repair crawl evidence. Normal authentication bookkeeping still
+applies. HTTP 429 indicates rate limiting (`Retry-After`); HTTP 503 indicates
+startup. The existing unversioned routes and their response contracts are unchanged.
+
 External link checks:
 
 ```bash
