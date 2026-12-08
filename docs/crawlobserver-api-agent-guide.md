@@ -30,7 +30,7 @@ Basic auth also exists for browser/admin access, but external agents should pref
 Recommended key type for external agents:
 
 - `project` API key for read-only access to one project.
-- `general` API key only when the agent must create crawls, manage projects, or perform admin operations.
+- `general` API key only when the agent must create crawls, manage projects, or perform admin operations. It grants intentional agency-wide full access; treat `CRAWLOBSERVER_API_KEY` as a master credential and keep it server-side.
 
 Project-scoped keys are intentionally limited:
 
@@ -38,6 +38,11 @@ Project-scoped keys are intentionally limited:
 - They cannot create/delete API keys.
 - They cannot start/resume/delete crawls.
 - They cannot access sessions from other projects.
+- They cannot reparse resources, run custom tests or extractions, or start session/current-snapshot interlinking simulations.
+- Global rulesets, extractor sets, application logs, and backups require full-access credentials; project-scoped requests receive `403`.
+- They can continue to read permitted session data, including stored extraction results. The project-bound targeted-rescan endpoint requires a separately issued project key with the `targeted_rescan` capability and matching project/session binding; the legacy session-only rescan route requires full-access credentials.
+
+Use a project key for normal monitoring. Do not expose the general master key to an external agent unless its agency-wide work and administrative access are explicitly required.
 
 ## Discover Server Info
 

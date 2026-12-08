@@ -1707,6 +1707,9 @@ func (s *Server) handleStructuredDataReport(w http.ResponseWriter, r *http.Reque
 // handleReparseResources re-extracts page resources from stored body_html
 // and HTTP-checks each unique resource.
 func (s *Server) handleReparseResources(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	sessionID := r.PathValue("id")
 	if !s.requireSessionAccess(w, r, sessionID) {
 		return

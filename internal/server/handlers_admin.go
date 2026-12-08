@@ -540,6 +540,9 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	backupDir := s.backupDir()
 	if backupDir == "" {
 		writeJSON(w, []backup.BackupInfo{})
@@ -872,6 +875,9 @@ func (s *Server) handleBatchAssignSessions(w http.ResponseWriter, r *http.Reques
 // --- Logs handlers ---
 
 func (s *Server) handleListLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 {
 		limit = 100
@@ -894,6 +900,9 @@ func (s *Server) handleListLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExportLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	logs, err := s.store.ExportLogs(r.Context())
 	if err != nil {
 		internalError(w, r, err)

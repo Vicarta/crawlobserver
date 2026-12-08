@@ -50,7 +50,18 @@ ClickHouse-сховище, вебінтерфейс, REST API, CLI та desktop 
 - Призначення користувачів на конкретні проєкти.
 - Проєктна ізоляція списків проєктів, crawl sessions і session data.
 - General API keys для адміністративних та cross-project операцій.
+- `CRAWLOBSERVER_API_KEY` Growth Core залишається general ключем із навмисним
+  agency-wide full access; його не слід трактувати як project-scoped ключ.
 - Project API keys для обмеженого read-only доступу до одного проєкту.
+- Read-only project keys не можуть запускати повторний розбір ресурсів, custom
+  tests, extractions чи interlinking simulations; вузький targeted rescan
+  доступний лише окремому project key з capability `targeted_rescan`.
+- Rulesets, extractor sets, application logs та backups є system-wide
+  ресурсами: їхній перегляд і керування потребують full-access credentials,
+  а не project-scoped read-only key.
+- Read-only project keys зберігають доступ до дозволених session і project
+  reads, зокрема власних crawl results; session/project boundaries перевіряє
+  сервер.
 - Project-bound targeted rescan API використовує окремий Project API key із
   privileged capability `targeted_rescan`; evidence-only Project API keys не
   отримують write access.

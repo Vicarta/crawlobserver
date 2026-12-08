@@ -617,12 +617,11 @@ system-wide administrative resources with a negative authorization matrix.
 
 **Requirements:** AUTH-27-01, AUTH-27-02, AUTH-27-03, TEST-27-01
 **Depends on:** Phase 25.1
-**Plans:** 0 plans
+**Plans:** 1 plan
 
 Plans:
-- [ ] TBD: Audit and harden reparse, tests, extractions, interlinking simulation,
-  global rulesets/extractor sets/logs/backups without changing the Growth Core
-  agency-wide master key contract.
+- [ ] 27-01: Harden work-triggering and system-wide API access, retain the Growth
+  Core master-key contract, and verify the app-only production rollout.
 
 ### Phase 28: Versioned external API evidence contracts
 

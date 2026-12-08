@@ -10852,19 +10852,18 @@ func TestProgress_WithRunningSession(t *testing.T) {
 // Coverage push — handleListRulesets error path (via store error)
 // =========================================================================
 
-func TestListRulesets_ProjectKeyCanAccess(t *testing.T) {
+func TestListRulesets_ProjectKeyBlocked(t *testing.T) {
 	_, handler, ks := newTestServer(t)
 	proj, _ := ks.CreateProject("test")
 	key, _ := ks.CreateAPIKey("proj-key", "project", &proj.ID)
 
-	// ListRulesets is accessible by project keys (no requireFullAccess)
 	req := httptest.NewRequest("GET", "/api/rulesets", nil)
 	req.Header.Set("X-API-Key", key.FullKey)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rec.Code)
 	}
 }
 
@@ -10872,7 +10871,7 @@ func TestListRulesets_ProjectKeyCanAccess(t *testing.T) {
 // Coverage push — handleListExtractorSets error path
 // =========================================================================
 
-func TestListExtractorSets_ProjectKeyCanAccess(t *testing.T) {
+func TestListExtractorSets_ProjectKeyBlocked(t *testing.T) {
 	_, handler, ks := newTestServer(t)
 	proj, _ := ks.CreateProject("test")
 	key, _ := ks.CreateAPIKey("proj-key", "project", &proj.ID)
@@ -10882,8 +10881,8 @@ func TestListExtractorSets_ProjectKeyCanAccess(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rec.Code)
 	}
 }
 

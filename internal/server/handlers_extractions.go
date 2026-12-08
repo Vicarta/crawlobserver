@@ -8,6 +8,9 @@ import (
 )
 
 func (s *Server) handleListExtractorSets(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	sets, err := s.keyStore.ListExtractorSets()
 	if err != nil {
 		internalError(w, r, err)
@@ -42,6 +45,9 @@ func (s *Server) handleCreateExtractorSet(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetExtractorSet(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	set, err := s.keyStore.GetExtractorSet(id)
 	if err != nil {
@@ -111,6 +117,9 @@ func (s *Server) handleGetExtractions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunExtractions(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	sessionID := r.PathValue("id")
 	if !s.requireSessionAccess(w, r, sessionID) {
 		return

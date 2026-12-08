@@ -9,6 +9,9 @@ import (
 )
 
 func (s *Server) handleListRulesets(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	rulesets, err := s.keyStore.ListRulesets()
 	if err != nil {
 		internalError(w, r, err)
@@ -43,6 +46,9 @@ func (s *Server) handleCreateRuleset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetRuleset(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	ruleset, err := s.keyStore.GetRuleset(id)
 	if err != nil {
@@ -94,6 +100,9 @@ func (s *Server) handleDeleteRuleset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunTests(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	sessionID := r.PathValue("id")
 	if !s.requireSessionAccess(w, r, sessionID) {
 		return

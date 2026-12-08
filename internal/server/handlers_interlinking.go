@@ -98,6 +98,9 @@ func (s *Server) handleInterlinkingOpportunities(w http.ResponseWriter, r *http.
 
 // handleSimulateInterlinking launches a PageRank simulation with virtual links.
 func (s *Server) handleSimulateInterlinking(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	sessionID := r.PathValue("id")
 	if !s.requireSessionAccess(w, r, sessionID) {
 		return
@@ -142,6 +145,9 @@ func (s *Server) handleSimulateInterlinking(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleProjectCurrentSnapshotSimulateInterlinking(w http.ResponseWriter, r *http.Request) {
+	if !requireFullAccess(w, r) {
+		return
+	}
 	projectID := r.PathValue("id")
 	if !requireProjectAccess(w, r, projectID) {
 		return
