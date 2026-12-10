@@ -1232,6 +1232,7 @@ func newDeltaLaunchFixture(t *testing.T) *deltaLaunchFixture {
 	snapshot := &storage.ProjectCurrentSnapshot{
 		ProjectID: projectID, SnapshotRevision: 7, CurrentSessionID: baselineID,
 		SourceSessionID: fullID, ContentWatermarkSessionID: watermarkID,
+		ContentWatermarkStartedAt: time.Now().UTC().Add(-time.Hour),
 		QualityEvaluationRevision: watermarkEval, BaselineQualityEvaluationRevision: fullEval,
 		QualityPromotionStatus: "applied",
 	}

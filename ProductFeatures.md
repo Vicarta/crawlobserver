@@ -592,10 +592,142 @@ shared rendered metadata shell diagnostics без site-specific правил.
   a genuine site-wide change can schedule most or all affected pages up to those
   ceilings, regardless of cohort size.
 
-### Критерії автоматичного повного обходу (цільова політика)
+### Автоматичний Full Crawl за локальним підтвердженням
 
-Поточний планувальник запускає лише Daily Delta. Нижче наведено умови для
-автоматичного Full Crawl; це не опис уже ввімкненої поведінки.
+Можливість вимкнена за замовчуванням і не має UI чи публічного API. Для
+початкового ввімкнення створюйте каталог лише для проєкту DI, після завершення
+активної сесії `ca3eed4e`. Production-каталог стану: `/var/lib/crawlobserver`;
+код застосунку не створює файли активації або подій. Автоматичного джерела
+сигналів наразі немає; події публікує лише окремий довірений локальний producer
+за підтвердженим operator evidence.
+
+- Ввімкнення: локальний оператор створює
+  `full-recrawl/<project-uuid>/.enabled` з UTC timestamp у RFC3339. Подія
+  `full-recrawl/<project-uuid>/<event-uuid>.json` обробляється лише коли
+  `observed_at` не старший за 24 години й не передує timestamp активації
+  (допуск майбутнього часу — 5 хвилин). Це відсікає старі перевірені міграції
+  й не запускає їх заднім числом.
+- UUID у назві файлу має бути канонічним і збігатися з `event_id`; `project_id`
+  має збігатися з каталогом проєкту. Файл має бути звичайним JSON-файлом до
+  64 KiB. Невідомі поля відхиляються. `evidence_ref` обов'язковий і має
+  посилатися на аудитований тикет, звіт або інше підтвердження.
+- Дозволені лише причини `missing_trusted_baseline`, `scope_changed`,
+  `structure_changed`, `url_migration`, `sitewide_collection_change`,
+  `delta_coverage_gap`. Причина — явне твердження оператора, а не висновок із
+  sitemap counts/`lastmod`, 5xx, PageRank, одного Quality Gate failure чи віку
+  попереднього обходу.
+- Для `missing_trusted_baseline` оператор задає `profile: "server_default"`,
+  актуальні `seeds` і `crawl_scope`; `expected_baseline_session_id` та
+  `expected_content_watermark_session_id` не задаються. Перед стартом система
+  окремо перевіряє, що Current Snapshot
+  відсутній і запит довіреного повного обходу справді не знайшов baseline.
+  Помилка читання або наявний, але неповний baseline не означають його
+  відсутність.
+- Для інших причин `expected_baseline_session_id` має називати поточну сесію
+  Current Snapshot, а `expected_content_watermark_session_id` — точний ID його
+  content watermark. Система повторно перевіряє обидва ID, що snapshot досі
+  поточний і прив'язаний до довіреного повного обходу того самого проєкту, а
+  `observed_at` є новішим за content watermark цього знімка. ID і час watermark
+  також мають збігатися між snapshot та його валідованою lineage. `scope_changed`
+  вимагає нові `seeds` та `crawl_scope`; `url_migration` — підтверджені нові
+  `seeds`; `sitewide_collection_change` — хоча б один явний параметр
+  `collection` (`store_html`, `store_link_position`, `measure_cwv`,
+  `follow_js_links`, `js_render_mode`, `extractor_set_id`). Для нових seed URL
+  приймаються лише абсолютні HTTP(S) адреси без userinfo та fragment.
+- Планувальник перевіряє події перед Daily Delta для кожного проєкту з
+  увімкненим Daily Delta. Якщо проєкт має активну чи поставлену в чергу сесію,
+  або перевірка сховища завершується помилкою, подія чекає наступного тика;
+  помилка не трактується як відсутність baseline. Після старту Full Crawl
+  Daily Delta у цьому ж тику не запускається. Якщо немає актуальної валідної
+  події, звичайний розклад Daily Delta працює без змін. Уже наявний, невідомий
+  або пошкоджений receipt і залишений `.guard` блокують повторний автоматичний
+  старт, але не блокують звичайний Daily Delta.
+- Full Crawl запускається з новим зарезервованим ID, seed URL та збереженою
+  конфігурацією вихідного довіреного обходу; він повторно отримує sitemap,
+  очищає Delta plan/ліміти та використовує звичайні quality gates. Попередній
+  Current Snapshot лишається незмінним до штатної публікації довіреного
+  результату.
+- До `StartCrawl` атомарно створюється одноразовий receipt
+  `<event-uuid>.receipt.json` та O_EXCL guard `.guard`. Receipt фіксує причину,
+  доказ, очікуваний baseline, поточний Current Snapshot, джерельну довірену
+  сесію, зарезервований або повернутий ID запуску, деталі та час оновлення;
+  стан може бути `starting`, `started`, `queued`, `start_failed`,
+  `start_id_mismatch`, `cancelled_before_start`, `stale_baseline`, `expired`,
+  `ignored_before_enrollment` або `rejected` (invalid event/config).
+  Після запису claim будь-яка помилка чи неоднозначний результат не повторюється,
+  зокрема після restart. Залишений після аварії `.guard` або receipt зі станом
+  `starting` вимагає ручної перевірки; не видаляйте його без підтвердження, що
+  сесію не було створено.
+
+У production host шлях `/opt/crawlobserver/app/deploy/state` змонтований як
+`/var/lib/crawlobserver` у контейнері. Наприклад, enrollment marker розміщується
+в `/opt/crawlobserver/app/deploy/state/full-recrawl/<DI-project-uuid>/.enabled`,
+а receipt події — в
+`/opt/crawlobserver/app/deploy/state/full-recrawl/<DI-project-uuid>/<event-uuid>.receipt.json`.
+Каталог проєкту має режим `0700`; marker і опубліковану подію створюйте з режимом
+`0600` та власником із налаштованих `APP_UID`/`APP_GID` у `deploy/.env`.
+
+Enrollment виконується один раз після того, як **усі** активні та поставлені в
+чергу сесії DI завершилися. Цей крок створює лише `.enabled`, не подію:
+
+```sh
+set -eu
+cd /opt/crawlobserver/app/deploy
+APP_UID="$(sed -n 's/^APP_UID=//p' .env)"
+APP_GID="$(sed -n 's/^APP_GID=//p' .env)"
+test -n "$APP_UID" && test -n "$APP_GID"
+project_id=replace-with-canonical-di-project-uuid
+dir="/opt/crawlobserver/app/deploy/state/full-recrawl/$project_id"
+install -d -o "$APP_UID" -g "$APP_GID" -m 0700 "$dir"
+
+test ! -e "$dir/.enabled"
+enroll_tmp="$(mktemp "$dir/.enabled.tmp.XXXXXX")"
+date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$enroll_tmp"
+chown "$APP_UID:$APP_GID" "$enroll_tmp"
+chmod 0600 "$enroll_tmp"
+mv "$enroll_tmp" "$dir/.enabled"
+```
+
+Публікуйте подію окремо, лише коли нове підтвердження щойно перевірене. Заново
+прочитайте поточний Current Snapshot і його content watermark; вкажіть актуальний
+Current Snapshot session ID. `observed_at` має бути фактичним часом цієї
+перевірки, новішим за enrollment та watermark і не старшим за 24 години на
+момент обробки. Новий `event_id` використовуйте лише один раз:
+
+```sh
+set -eu
+cd /opt/crawlobserver/app/deploy
+APP_UID="$(sed -n 's/^APP_UID=//p' .env)"
+APP_GID="$(sed -n 's/^APP_GID=//p' .env)"
+test -n "$APP_UID" && test -n "$APP_GID"
+project_id=replace-with-canonical-di-project-uuid
+baseline_id=replace-with-current-snapshot-session-uuid
+watermark_id=replace-with-current-snapshot-content-watermark-session-uuid
+dir="/opt/crawlobserver/app/deploy/state/full-recrawl/$project_id"
+evidence_ref=replace-with-audited-incident-or-ticket
+
+event_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+observed_at="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+test ! -e "$dir/$event_id.json"
+test ! -e "$dir/$event_id.receipt.json"
+event_tmp="$(mktemp "$dir/.event.XXXXXX")"
+cat > "$event_tmp" <<JSON
+{"event_id":"$event_id","project_id":"$project_id","reason":"structure_changed","observed_at":"$observed_at","evidence_ref":"$evidence_ref","expected_baseline_session_id":"$baseline_id","expected_content_watermark_session_id":"$watermark_id"}
+JSON
+chown "$APP_UID:$APP_GID" "$event_tmp"
+chmod 0600 "$event_tmp"
+mv "$event_tmp" "$dir/$event_id.json"
+```
+
+Не змінюйте й не видаляйте event або receipt після спроби запуску; не публікуйте
+повторно ту саму подію під тим самим UUID, навіть за `start_failed`,
+`start_id_mismatch` чи відсутнього receipt після аварії. Новий запуск потребує
+нового підтвердженого сигналу та нового UUID. Видалення `.enabled` блокує
+спроби, які ще не пройшли фінальну перевірку активації. Спроба, яка вже
+пройшла цю перевірку, може записати claim і стартувати; видалення маркера
+не скасовує прийнятий, поставлений у чергу чи активний обхід.
+Server читає ці файли лише як дані та ніколи їх не виконує. Відсутність
+enrollment marker означає, що автоматичний Full Crawl вимкнений.
 
 - Підтверджено, що проєкт ще не має придатного довіреного повного обходу, і
   відомі актуальні seed URL, межі та конфігурація обходу. Помилка читання або

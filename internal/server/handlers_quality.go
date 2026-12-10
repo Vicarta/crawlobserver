@@ -1332,10 +1332,16 @@ func recordQualityPromotion(ctx context.Context, qs qualityStorage, event storag
 }
 
 var qualityPromotionLocks sync.Map
+var manualProjectLaunchGates sync.Map
 
 func qualityPromotionLock(projectID string) *sync.Mutex {
 	lock, _ := qualityPromotionLocks.LoadOrStore(projectID, &sync.Mutex{})
 	return lock.(*sync.Mutex)
+}
+
+func manualProjectLaunchGate(projectID string) *sync.RWMutex {
+	gate, _ := manualProjectLaunchGates.LoadOrStore(projectID, &sync.RWMutex{})
+	return gate.(*sync.RWMutex)
 }
 
 func sanitizeQualityAuditDetail(value string) string {

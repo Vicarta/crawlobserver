@@ -50,6 +50,32 @@ func applySavedCrawlerConfig(cfg *config.Config, saved config.CrawlerConfig, new
 	}
 }
 
+func applyPreservedCrawlerConfig(cfg *config.Config, saved config.CrawlerConfig, fetchSitemaps *bool, crawlSitemapOnly bool) {
+	current := cfg.Crawler
+	cfg.Crawler = saved
+	// Historical crawl settings must not restore runtime network policy or secrets.
+	cfg.Crawler.AllowPrivateIPs = current.AllowPrivateIPs
+	cfg.Crawler.SourceIP = current.SourceIP
+	cfg.Crawler.ForceIPv4 = current.ForceIPv4
+	cfg.Crawler.Cloudflare = current.Cloudflare
+	cfg.Crawler.PrimaryRequestPressure = current.PrimaryRequestPressure
+	if fetchSitemaps != nil {
+		cfg.Crawler.FetchSitemaps = boolPtr(*fetchSitemaps || crawlSitemapOnly)
+	}
+}
+
+func applyCrawlGuardrails(cfg *config.CrawlerConfig, maxWorkers int) {
+	if maxWorkers <= 0 {
+		maxWorkers = 100
+	}
+	if cfg.Workers > maxWorkers {
+		cfg.Workers = maxWorkers
+	}
+	if cfg.MaxPages <= 0 {
+		cfg.MaxPages = defaultMaxPages
+	}
+}
+
 func restoreSavedCrawlerConfig(cfg *config.Config, serialized string, newSession bool) {
 	if serialized != "" {
 		var savedFields struct {
@@ -161,6 +187,7 @@ type CrawlRequest struct {
 	StoreHTML                    bool                                 `json:"store_html"`
 	StoreLinkPosition            *bool                                `json:"store_link_position,omitempty"`
 	ReservedSessionID            string                               `json:"-"`
+	PreservedCfg                 *config.CrawlerConfig                `json:"-"`
 	CrawlScope                   string                               `json:"crawl_scope"`
 	ProjectID                    *string                              `json:"project_id"`
 	CheckExternalLinks           *bool                                `json:"check_external_links"`
@@ -212,6 +239,10 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 
 	// Build config overrides
 	cfg := *m.cfg
+	preserveConfig := req.PreservedCfg != nil
+	if preserveConfig {
+		applyPreservedCrawlerConfig(&cfg, *req.PreservedCfg, req.FetchSitemaps, req.CrawlSitemapOnly)
+	}
 	crawlerCfg := cfg.Crawler
 	if req.MaxPages > 0 {
 		crawlerCfg.MaxPages = req.MaxPages
@@ -237,25 +268,15 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 			crawlerCfg.Delay = d
 		}
 	}
-	crawlerCfg.StoreHTML = req.StoreHTML
+	if !preserveConfig {
+		crawlerCfg.StoreHTML = req.StoreHTML
+	}
 	applyStoreLinkPositionOverride(&crawlerCfg, req.StoreLinkPosition)
 	if req.CrawlScope != "" {
 		crawlerCfg.CrawlScope = req.CrawlScope
 	}
 
-	// Guardrails: cap workers to MaxWorkers
-	maxWorkers := m.cfg.Crawler.MaxWorkers
-	if maxWorkers <= 0 {
-		maxWorkers = 100
-	}
-	if crawlerCfg.Workers > maxWorkers {
-		crawlerCfg.Workers = maxWorkers
-	}
-
-	// Guardrails: default max_pages to avoid infinite crawl
-	if crawlerCfg.MaxPages <= 0 {
-		crawlerCfg.MaxPages = defaultMaxPages
-	}
+	applyCrawlGuardrails(&crawlerCfg, m.cfg.Crawler.MaxWorkers)
 
 	cfg.Crawler = crawlerCfg
 
@@ -283,21 +304,25 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	if len(req.ExcludePatterns) > 0 {
 		cfg.Crawler.ExcludePatterns = req.ExcludePatterns
 	}
-	cfg.Crawler.CheckExternalLinks = boolPtr(req.CheckExternalLinks == nil || *req.CheckExternalLinks)
-	cfg.Crawler.ExternalLinkWorkers = req.ExternalLinkWorkers
-	if cfg.Crawler.ExternalLinkWorkers <= 0 {
-		cfg.Crawler.ExternalLinkWorkers = defaultExternalWorkers
+	if !preserveConfig {
+		cfg.Crawler.CheckExternalLinks = boolPtr(req.CheckExternalLinks == nil || *req.CheckExternalLinks)
+		cfg.Crawler.ExternalLinkWorkers = req.ExternalLinkWorkers
+		if cfg.Crawler.ExternalLinkWorkers <= 0 {
+			cfg.Crawler.ExternalLinkWorkers = defaultExternalWorkers
+		}
 	}
 	cfg.Crawler.CrawlSitemapOnly = req.CrawlSitemapOnly
 	cfg.Crawler.FetchSitemaps = boolPtr(req.FetchSitemaps == nil || *req.FetchSitemaps || req.CrawlSitemapOnly)
-	cfg.Crawler.CheckPageResources = boolPtr(req.CheckPageResources == nil || *req.CheckPageResources)
-	cfg.Crawler.ResourceWorkers = req.ResourceWorkers
-	if cfg.Crawler.ResourceWorkers <= 0 {
-		cfg.Crawler.ResourceWorkers = defaultResourceWorkers
+	if !preserveConfig {
+		cfg.Crawler.CheckPageResources = boolPtr(req.CheckPageResources == nil || *req.CheckPageResources)
+		cfg.Crawler.ResourceWorkers = req.ResourceWorkers
+		if cfg.Crawler.ResourceWorkers <= 0 {
+			cfg.Crawler.ResourceWorkers = defaultResourceWorkers
+		}
+		cfg.Crawler.FollowJSLinks = req.FollowJSLinks
+		cfg.Crawler.MeasureCWV = req.MeasureCWV
+		cfg.Crawler.ExtractorSetID = req.ExtractorSetID
 	}
-	cfg.Crawler.FollowJSLinks = req.FollowJSLinks
-	cfg.Crawler.MeasureCWV = req.MeasureCWV
-	cfg.Crawler.ExtractorSetID = req.ExtractorSetID
 
 	// JS rendering overrides
 	if req.JSRenderMode != "" {
@@ -319,7 +344,6 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	for i, s := range sessionSeeds {
 		sessionSeeds[i] = normalizer.EnsureScheme(s)
 	}
-
 	engine := NewEngine(&cfg, m.store)
 	if req.DeltaPlan != nil && req.DeltaPlan.UseConditionalRequests {
 		baselineID := req.DeltaPlan.ConditionalRequestBaselineSessionID
@@ -365,6 +389,9 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 
 	// URL exclude patterns
 	engine.excludePatterns = req.ExcludePatterns
+	if preserveConfig {
+		engine.excludePatterns = cfg.Crawler.ExcludePatterns
+	}
 
 	// JS rendering
 	engine.followJSLinks = cfg.Crawler.FollowJSLinks
@@ -1087,8 +1114,10 @@ func (m *Manager) enqueue(sessionID string, engine *Engine, seeds []string) {
 
 	// Persist queued status
 	engine.session.Status = "queued"
-	if err := m.store.InsertSession(context.Background(), engine.session.ToStorageRow()); err != nil {
-		applog.Errorf("crawler", "enqueue: could not persist queued session %s: %v", sessionID, err)
+	if m.store != nil {
+		if err := m.store.InsertSession(context.Background(), engine.session.ToStorageRow()); err != nil {
+			applog.Errorf("crawler", "enqueue: could not persist queued session %s: %v", sessionID, err)
+		}
 	}
 	applog.Infof("crawler", "Session %s queued (all slots busy)", sessionID)
 }
@@ -1119,17 +1148,21 @@ func (m *Manager) promoteNext() {
 		m.queueMu.Unlock()
 		return
 	}
+	// Keep the queue entry visible if another launch wins the released slot.
+	select {
+	case m.sem <- struct{}{}:
+	default:
+		m.queueMu.Unlock()
+		return
+	}
 	next := m.queue[0]
-	m.queue = m.queue[1:]
-	delete(m.queuedSet, next.sessionID)
-	m.queueMu.Unlock()
-
-	// Acquire the semaphore slot (should succeed immediately since caller just released one)
-	m.sem <- struct{}{}
 
 	m.mu.Lock()
 	m.engines[next.sessionID] = next.engine
 	m.mu.Unlock()
+	m.queue = m.queue[1:]
+	delete(m.queuedSet, next.sessionID)
+	m.queueMu.Unlock()
 
 	applog.Infof("crawler", "Promoting queued session %s", next.sessionID)
 	go m.runEngine(next.sessionID, next.engine, next.seeds)

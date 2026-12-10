@@ -1,8 +1,10 @@
 package crawler
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SEObserver/crawlobserver/internal/config"
 )
@@ -81,6 +83,124 @@ func TestRestoreSavedCrawlerConfigLinkPositionOptIn(t *testing.T) {
 				t.Errorf("StoreHTML = %t, want %t", cfg.Crawler.StoreHTML, tt.wantStoreHTML)
 			}
 		})
+	}
+}
+
+func TestApplyPreservedCrawlerConfigKeepsFullBaselineAndRefreshesSitemap(t *testing.T) {
+	pressure := config.PrimaryRequestPressureConfig{MaxInFlightPerOrigin: 4, FailureWindow: 12, FailureTrigger: 2, InitialCooldown: 3, MaximumCooldown: 9, RecoverySuccesses: 2}
+	currentCloudflare := config.CloudflareConfig{
+		Enabled: true, Resolver: "api", APIURL: "https://current.test/solve", APIKey: "runtime-key",
+		SolveTimeout: 30, MaxHoldURLs: 11,
+	}
+	cfg := &config.Config{Crawler: config.CrawlerConfig{
+		AllowPrivateIPs: false, SourceIP: "198.51.100.8", ForceIPv4: true,
+		Cloudflare: currentCloudflare, PrimaryRequestPressure: pressure,
+	}}
+	saved := config.CrawlerConfig{
+		MaxPages: 777, MaxDepth: 8, Workers: 50, CrawlScope: "domain",
+		StoreHTML: true, StoreLinkPosition: true, CrawlSitemapOnly: false,
+		FetchSitemaps: boolPtr(false), FollowJSLinks: true, MeasureCWV: true,
+		ExcludePatterns: []string{"/private/"},
+		AllowPrivateIPs: true, SourceIP: "203.0.113.55", ForceIPv4: false,
+		Cloudflare:             config.CloudflareConfig{Enabled: false, Resolver: "old", APIURL: "https://old.test", APIKey: "historical-secret"},
+		PrimaryRequestPressure: config.PrimaryRequestPressureConfig{MaxInFlightPerOrigin: 9},
+	}
+	applyPreservedCrawlerConfig(cfg, saved, boolPtr(true), false)
+	applyCrawlGuardrails(&cfg.Crawler, 8)
+	got := cfg.Crawler
+	if got.MaxPages != 777 || got.MaxDepth != 8 || got.Workers != 8 || got.CrawlScope != "domain" ||
+		!got.StoreHTML || !got.StoreLinkPosition || !got.FollowJSLinks || !got.MeasureCWV ||
+		got.FetchSitemaps == nil || !*got.FetchSitemaps || got.Cloudflare.APIKey != "runtime-key" {
+		t.Fatalf("preserved crawler config = %#v", got)
+	}
+	if len(got.ExcludePatterns) != 1 || got.ExcludePatterns[0] != "/private/" {
+		t.Fatalf("preserved exclude patterns = %#v", got.ExcludePatterns)
+	}
+	if got.AllowPrivateIPs || got.SourceIP != "198.51.100.8" || !got.ForceIPv4 || got.Cloudflare != currentCloudflare || got.PrimaryRequestPressure != pressure {
+		t.Fatalf("runtime network and request policy = %#v", got)
+	}
+}
+
+func TestApplyCrawlGuardrailsDefaultsUnsetPageLimit(t *testing.T) {
+	cfg := config.CrawlerConfig{Workers: 10}
+	applyCrawlGuardrails(&cfg, 0)
+	if cfg.Workers != 10 || cfg.MaxPages != defaultMaxPages {
+		t.Fatalf("crawl guardrails = workers %d, max pages %d", cfg.Workers, cfg.MaxPages)
+	}
+}
+
+func TestPromoteNextKeepsQueuedEntryWhenSemaphoreWasTaken(t *testing.T) {
+	manager := newTestManager(1)
+	manager.sem <- struct{}{}
+	engine := NewEngine(&config.Config{Crawler: config.CrawlerConfig{Workers: 1}}, nil)
+	manager.queue = []queuedCrawl{{sessionID: "queued-session", engine: engine, seeds: []string{"https://example.test/"}}}
+	manager.queuedSet["queued-session"] = true
+
+	manager.promoteNext()
+	if !manager.IsQueued("queued-session") || manager.IsRunning("queued-session") {
+		t.Fatalf("semaphore contention lost queued visibility: queued=%v running=%v", manager.IsQueued("queued-session"), manager.IsRunning("queued-session"))
+	}
+}
+
+func TestStartCrawlSerializesPreservedFullConfigAfterRequestDefaultsAndCaps(t *testing.T) {
+	manager := newTestManager(1)
+	manager.cfg.Crawler = config.CrawlerConfig{
+		Workers: 8, MaxWorkers: 4, MaxPages: 500, Timeout: 2 * time.Second,
+		MaxBodySize: 1024 * 1024, UserAgent: "runtime-agent", SourceIP: "198.51.100.8",
+		ForceIPv4: true, AllowPrivateIPs: false,
+		DiscoveryBudget:        intPtr(31),
+		Cloudflare:             config.CloudflareConfig{Enabled: true, Resolver: "api", APIURL: "https://runtime.test/solve", APIKey: "runtime-secret", MaxHoldURLs: 11},
+		PrimaryRequestPressure: config.DefaultPrimaryRequestPressureConfig(),
+	}
+	manager.sem <- struct{}{}
+
+	saved := config.CrawlerConfig{
+		Workers: 20, MaxPages: 777, MaxDepth: 8, Timeout: 3 * time.Second,
+		MaxBodySize: 2 * 1024 * 1024, UserAgent: "baseline-agent", CrawlScope: "domain",
+		StoreHTML: true, CheckExternalLinks: boolPtr(false), ExternalLinkWorkers: 11,
+		CheckPageResources: boolPtr(false), ResourceWorkers: 9, FollowJSLinks: true,
+		MeasureCWV: true, ExtractorSetID: "baseline-extractor", FetchSitemaps: boolPtr(true),
+		AllowPrivateIPs: true, SourceIP: "203.0.113.55", ForceIPv4: false,
+		Cloudflare: config.CloudflareConfig{Enabled: false, Resolver: "old", APIURL: "https://old.test/solve", APIKey: "historical-secret"},
+	}
+	projectID := "project-test"
+	pressure := config.PrimaryRequestPressureConfig{
+		MaxInFlightPerOrigin: 7, MinimumStartInterval: 75 * time.Millisecond,
+		FailureWindow: 10, FailureTrigger: 2, InitialCooldown: 3 * time.Second,
+		MaximumCooldown: 9 * time.Second, RecoverySuccesses: 2,
+	}
+	sessionID, err := manager.StartCrawl(CrawlRequest{
+		Seeds: []string{"https://example.test/"}, ProjectID: &projectID,
+		PreservedCfg: &saved, FetchSitemaps: boolPtr(true), PrimaryRequestPressure: &pressure,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manager.queue) != 1 || manager.queue[0].sessionID != sessionID {
+		t.Fatalf("queued sessions = %#v", manager.queue)
+	}
+	var serialized struct {
+		Crawler config.CrawlerConfig
+	}
+	if err := json.Unmarshal([]byte(manager.queue[0].engine.session.ToStorageRow().Config), &serialized); err != nil {
+		t.Fatal(err)
+	}
+	got := serialized.Crawler
+	if got.Workers != 4 || got.MaxPages != 777 || got.MaxDepth != 8 || got.UserAgent != "baseline-agent" || got.CrawlScope != "domain" {
+		t.Fatalf("saved profile/limits were not preserved and capped: %#v", got)
+	}
+	if got.DiscoveryBudget != nil {
+		t.Fatalf("Delta discovery budget leaked into preserved full crawl: %#v", got.DiscoveryBudget)
+	}
+	if !got.StoreHTML || got.CheckExternalLinks == nil || *got.CheckExternalLinks || got.ExternalLinkWorkers != 11 ||
+		got.CheckPageResources == nil || *got.CheckPageResources || got.ResourceWorkers != 9 ||
+		!got.FollowJSLinks || !got.MeasureCWV || got.ExtractorSetID != "baseline-extractor" {
+		t.Fatalf("saved collection config was overwritten by zero-value request defaults: %#v", got)
+	}
+	if got.AllowPrivateIPs || got.SourceIP != "198.51.100.8" || !got.ForceIPv4 ||
+		!got.Cloudflare.Enabled || got.Cloudflare.Resolver != "api" || got.Cloudflare.APIURL != "https://runtime.test/solve" ||
+		got.Cloudflare.MaxHoldURLs != 11 || got.Cloudflare.APIKey != "" || got.PrimaryRequestPressure != pressure {
+		t.Fatalf("runtime policy was not applied to serialized config: %#v", got)
 	}
 }
 

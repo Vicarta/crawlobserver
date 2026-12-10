@@ -500,6 +500,13 @@ func (s *Server) runDueDeltaProjects(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		suppressDelta, err := s.processFullRecrawlEvent(ctx, st.ProjectID)
+		if err != nil {
+			applog.Warnf("server", "automatic full-recrawl check failed for project %s", st.ProjectID)
+		}
+		if suppressDelta {
+			continue
+		}
 		if !deltaScheduleDue(st, time.Now()) {
 			continue
 		}

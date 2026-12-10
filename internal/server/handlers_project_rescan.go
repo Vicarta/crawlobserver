@@ -151,7 +151,10 @@ func (s *Server) handleProjectRescanPages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	projectGate := manualProjectLaunchGate(projectID)
+	projectGate.RLock()
 	count, rescanErr := s.manager.RescanPages(sessionID, normalizedURLs)
+	projectGate.RUnlock()
 	completedAt := time.Now().UTC()
 	if rescanErr != nil {
 		errorCode, message, statusCode := classifyProjectRescanFailure(rescanErr)

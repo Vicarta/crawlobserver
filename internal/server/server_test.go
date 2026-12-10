@@ -3188,6 +3188,9 @@ func TestProvider_Disconnect(t *testing.T) {
 
 func TestResume_WithOverrides(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"old-sess": {ID: "old-sess", Status: "completed"},
+	}
 
 	mm := srv.manager.(*mockManager)
 
@@ -3231,6 +3234,9 @@ func TestResume_WithOverrides(t *testing.T) {
 
 func TestResume_WithFullRecrawlFlag(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"old-sess": {ID: "old-sess", Status: "completed"},
+	}
 
 	mm := srv.manager.(*mockManager)
 	mm.resumeResult = "new-sess"
@@ -3269,6 +3275,9 @@ func TestResume_WithFullRecrawlFlag(t *testing.T) {
 
 func TestResume_WithoutBody(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"old-sess": {ID: "old-sess", Status: "completed"},
+	}
 
 	mm := srv.manager.(*mockManager)
 
@@ -5259,6 +5268,9 @@ func TestHandleRecomputeDepths_SessionNotFound(t *testing.T) {
 
 func TestHandleRetryFailed_Success(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"sess1": {ID: "sess1", Status: "completed"},
+	}
 	mm := srv.manager.(*mockManager)
 
 	mm.retryCount = 5
@@ -5281,6 +5293,9 @@ func TestHandleRetryFailed_Success(t *testing.T) {
 
 func TestHandleRetryFailed_Error(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"sess1": {ID: "sess1", Status: "completed"},
+	}
 	mm := srv.manager.(*mockManager)
 
 	mm.retryErr = fmt.Errorf("no failed pages")
@@ -5297,6 +5312,9 @@ func TestHandleRetryFailed_Error(t *testing.T) {
 
 func TestHandleRetryFailed_WithStatusCode(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"sess1": {ID: "sess1", Status: "completed"},
+	}
 	mm := srv.manager.(*mockManager)
 
 	mm.retryCount = 3
@@ -5319,6 +5337,9 @@ func TestHandleRetryFailed_WithStatusCode(t *testing.T) {
 
 func TestHandleRescanPages_Success(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"sess1": {ID: "sess1", Status: "completed"},
+	}
 	mm := srv.manager.(*mockManager)
 	mm.rescanCount = 2
 
@@ -9075,6 +9096,9 @@ func TestResumeCrawl_NoAuth(t *testing.T) {
 
 func TestResumeCrawl_Error(t *testing.T) {
 	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionByID = map[string]*storage.CrawlSession{
+		"sess-1": {ID: "sess-1", Status: "completed"},
+	}
 	mm := srv.manager.(*mockManager)
 	mm.resumeErr = fmt.Errorf("cannot resume")
 
@@ -9085,6 +9109,19 @@ func TestResumeCrawl_Error(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestResumeCrawl_FailsClosedWhenProjectLookupFails(t *testing.T) {
+	srv, handler, _ := newTestServer(t)
+	srv.store.(*mockStore).getSessionErr = fmt.Errorf("session storage unavailable")
+	mm := srv.manager.(*mockManager)
+	body := jsonBody(t, map[string]interface{}{"full_recrawl": true})
+	req := authRequest(httptest.NewRequest("POST", "/api/sessions/sess-1/resume", body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || len(mm.resumeCalls) != 0 {
+		t.Fatalf("lookup failure response = %d %s, resume calls = %#v", rec.Code, rec.Body.String(), mm.resumeCalls)
 	}
 }
 
@@ -12230,10 +12267,19 @@ func TestRetryFailed_WithStatusCode(t *testing.T) {
 // ---------- handleResumeCrawl with overrides ----------
 
 func TestResumeCrawl_WithOverrides(t *testing.T) {
-	_, handler, _ := newTestServer(t)
+	srv, handler, _ := newTestServer(t)
+	projectID := "dispatch-lock-test"
+	store := srv.store.(*mockStore)
+	store.sessions = []storage.CrawlSession{
+		{ID: "active-other", ProjectID: &projectID, Status: "running"},
+		{ID: "sess-1234567890", ProjectID: &projectID, Status: "completed"},
+	}
+	store.getSessionByID = map[string]*storage.CrawlSession{
+		"sess-1234567890": {ID: "sess-1234567890", ProjectID: &projectID, Status: "completed"},
+	}
 
 	body := jsonBody(t, map[string]interface{}{
-		"max_pages": 100,
+		"max_pages": 100, "full_recrawl": true,
 	})
 	req := authRequest(httptest.NewRequest("POST", "/api/sessions/sess-1234567890/resume", body))
 	rec := httptest.NewRecorder()

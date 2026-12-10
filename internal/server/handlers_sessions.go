@@ -559,6 +559,12 @@ func (s *Server) handleStartCrawl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var projectGate *sync.RWMutex
+	if req.ProjectID != nil {
+		projectGate = manualProjectLaunchGate(*req.ProjectID)
+		projectGate.RLock()
+		defer projectGate.RUnlock()
+	}
 	sessionID, err := s.manager.StartCrawl(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -605,6 +611,14 @@ func (s *Server) handleResumeCrawl(w http.ResponseWriter, r *http.Request) {
 		overrides = &req
 	}
 
+	lock, err := s.lockSessionProjectDispatch(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if lock != nil {
+		defer lock.RUnlock()
+	}
 	runSessionID, err := s.manager.ResumeCrawl(sessionID, overrides)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1036,6 +1050,14 @@ func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
 		}
 		overrides.RetryStatusCode = statusCode
 	}
+	lock, err := s.lockSessionProjectDispatch(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if lock != nil {
+		defer lock.RUnlock()
+	}
 
 	count, err := s.manager.RetryFailed(sessionID, overrides)
 	if err != nil {
@@ -1063,6 +1085,14 @@ func (s *Server) handleRescanPages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	lock, err := s.lockSessionProjectDispatch(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if lock != nil {
+		defer lock.RUnlock()
+	}
 
 	count, err := s.manager.RescanPages(sessionID, req.URLs)
 	if err != nil {
@@ -1075,6 +1105,22 @@ func (s *Server) handleRescanPages(w http.ResponseWriter, r *http.Request) {
 		"message": fmt.Sprintf("Rescanned %d selected page(s) for session %s", count, sessionID),
 		"count":   count,
 	})
+}
+
+func (s *Server) lockSessionProjectDispatch(ctx context.Context, sessionID string) (*sync.RWMutex, error) {
+	if s.store == nil {
+		return nil, fmt.Errorf("session storage unavailable")
+	}
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if session == nil || session.ProjectID == nil || strings.TrimSpace(*session.ProjectID) == "" {
+		return nil, nil
+	}
+	gate := manualProjectLaunchGate(*session.ProjectID)
+	gate.RLock()
+	return gate, nil
 }
 
 func (s *Server) handleStatusTimeline(w http.ResponseWriter, r *http.Request) {
