@@ -294,7 +294,7 @@ func (s *Server) deriveExternalV1QualityState(ctx context.Context, store externa
 	}
 	result := *stored
 	result.StaleReasons = append([]string(nil), stored.StaleReasons...)
-	if result.EvaluatorRevision != expectedQualityEvaluatorRevision(result.IsFullCrawl) {
+	if !supportedQualityEvaluatorRevision(result.IsFullCrawl, result.EvaluatorRevision) {
 		markQualityReadStale(&result, "evaluator_revision_changed")
 	}
 	if result.PageRankPredicateVersion != storage.PageRankEligiblePredicateVersion {

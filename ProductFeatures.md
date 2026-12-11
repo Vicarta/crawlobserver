@@ -828,7 +828,10 @@ Snapshot зберігається до штатної публікації но�
 - Session-level result: trusted, warning або untrusted, score і findings.
 - Порівняння full crawl з останнім trusted full baseline.
 - Coverage drop/growth thresholds.
-- Internal-link drop threshold.
+- Full-crawl internal-link drop threshold uses distinct successful HTML
+  destinations reached from successful HTML source pages; the prior raw anchor
+  count remains diagnostic. New crawl configs pin the metric version, while
+  historical unstamped Full evaluations retain their v2 identity.
 - Growth thresholds для 404, 5xx, noindex, redirects і canonical mismatch.
 - PageRank top-page overlap і zero-PageRank checks.
 - Stable canary URLs з expected status, final URL, canonical, title fragment,
@@ -851,11 +854,12 @@ Snapshot зберігається до штатної публікації но�
 - Evaluation revision детерміновано зв'язує session, PageRank evidence,
   eligibility predicate, evaluator/rules і baseline revisions; scheduler
   переоцінює при будь-якій зміні lineage, включно з покращенням або погіршенням.
-- Evaluator revision залежить від типу сесії: full crawl зберігає v2 identity,
-  а Daily Delta використовує v3 із fail-closed `stale_delta_baseline`. Тому
-  старі Delta v2 verdicts стають stale і переходять на окрему immutable v3
-  evaluation, не змінюючи full-baseline revisions; повторний scheduler replay
-  працює ідемпотентно без finding-count collision.
+- Evaluator revision залежить від типу та збереженої конфігурації сесії:
+  Full без метрики-маркера зберігає v2 identity, нові Full з окремим маркером
+  використовують v4 для distinct linked HTML destinations, а Daily Delta
+  використовує v3 із fail-closed `stale_delta_baseline`. Старі Delta v2 verdicts
+  стають stale та переходять на окрему immutable v3 evaluation, не змінюючи
+  full-baseline revisions; повторний scheduler replay ідемпотентний.
 - Scheduler використовує bounded fair scan, тому старі stale/missing сесії не
   блокуються новішими no-op результатами; він не виконує reconciliation, поки
   active crawl включно з PageRank finalization, а після ClickHouse memory-limit
@@ -869,6 +873,13 @@ Snapshot зберігається до штатної публікації но�
 - Admin може синхронно й ідемпотентно переоцінити завершену сесію через API/UI
   з explicit confirmation, audit reason та optimistic revision checks; операція
   не створює crawl, не перераховує PageRank і не послаблює thresholds.
+- Admin може запросити audit-only preview нової Full link-метрики через
+  `POST /api/sessions/{id}/quality/re-evaluate` з `preview: true`, `confirm: true`,
+  `reason`, `expected_evaluation_revision` і `expected_pagerank_evidence_revision`;
+  preview історичної сесії використовує pinned evaluation, evidence і baseline revisions,
+  читає саме immutable baseline generation, не публікує quality pointer, не
+  створює PageRank evidence і не запускає Current Snapshot promotion. Preview
+  записує лише lifecycle audit events.
 - Після успішного re-evaluate modal і session badge перечитують authoritative
   quality, immutable history та PageRank evidence через GET; частковий POST
   result не може тимчасово приховати наявні findings. Idempotent response

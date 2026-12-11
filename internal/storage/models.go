@@ -338,6 +338,7 @@ type CrawlQualityActionEvent struct {
 // storage to publish a replacement evaluation.
 type QualityReevaluateRequest struct {
 	Confirm                          bool   `json:"confirm"`
+	Preview                          bool   `json:"preview,omitempty"`
 	Reason                           string `json:"reason"`
 	ExpectedEvaluationRevision       string `json:"expected_evaluation_revision,omitempty"`
 	ExpectedPageRankEvidenceRevision string `json:"expected_pagerank_evidence_revision,omitempty"`
@@ -345,6 +346,7 @@ type QualityReevaluateRequest struct {
 
 // QualityReevaluateResponse is returned by the idempotent repair endpoint.
 type QualityReevaluateResponse struct {
+	Preview          bool                        `json:"preview,omitempty"`
 	Changed          bool                        `json:"changed"`
 	PromotionChanged bool                        `json:"promotion_changed"`
 	Result           *CrawlQualityResult         `json:"result,omitempty"`

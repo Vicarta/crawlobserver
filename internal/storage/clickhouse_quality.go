@@ -929,6 +929,46 @@ func (s *Store) CrawlQualityMetrics(ctx context.Context, sessionID string, topN 
 	return &metrics, nil
 }
 
+// DistinctSuccessfulLinkedHTMLDestinations counts unique successful HTML pages
+// linked from successful HTML source pages. Only verified one-hop 301/308
+// targets are resolved to their final URL.
+func (s *Store) DistinctSuccessfulLinkedHTMLDestinations(ctx context.Context, sessionID string) (uint64, error) {
+	query := `WITH
+		successful_html AS (
+			SELECT DISTINCT p.url AS url
+			FROM crawlobserver.pages AS p FINAL
+			WHERE p.crawl_session_id = ?
+			  AND ` + PageTypeSQLExpression + ` = 'html'
+			  AND p.status_code BETWEEN 200 AND 299
+			  AND ` + finalOutcomeHTTPStatus + ` BETWEEN 200 AND 299
+		),
+		direct_redirects AS (
+			SELECT p.url AS redirect_url, p.final_url AS destination_url
+			FROM crawlobserver.pages AS p FINAL
+			WHERE p.crawl_session_id = ?
+			  AND p.status_code IN (301, 308)
+			  AND p.final_url != '' AND p.final_url != p.url
+			  AND length(p.redirect_chain) = 1
+			  AND tupleElement(p.redirect_chain[1], 1) = p.url
+			  AND tupleElement(p.redirect_chain[1], 2) IN (301, 308)
+		),
+		mapped_destinations AS (
+			SELECT DISTINCT if(r.redirect_url = '', l.target_url, r.destination_url) AS url
+			FROM crawlobserver.links AS l
+			INNER JOIN successful_html AS source ON source.url = l.source_url
+			LEFT JOIN direct_redirects AS r ON r.redirect_url = l.target_url
+			WHERE l.crawl_session_id = ? AND l.is_internal = true
+		)
+		SELECT count()
+		FROM mapped_destinations AS mapped
+		INNER JOIN successful_html AS destination ON destination.url = mapped.url`
+	var count uint64
+	if err := s.conn.QueryRow(ctx, query, sessionID, sessionID, sessionID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting distinct successful linked HTML destinations: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) TopPageRankURLs(ctx context.Context, sessionID string, limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 20

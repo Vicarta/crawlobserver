@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	qualityEvaluatorRevision      = "quality-evaluator-v2"
-	qualityDeltaEvaluatorRevision = "quality-evaluator-v3"
-	qualitySchedulerMemoryBackoff = 5 * time.Minute
+	qualityEvaluatorRevision           = "quality-evaluator-v2"
+	qualityDeltaEvaluatorRevision      = "quality-evaluator-v3"
+	qualityFullLinkedEvaluatorRevision = "quality-evaluator-v4"
+	qualitySchedulerMemoryBackoff      = 5 * time.Minute
 )
 
 type qualityStorage interface {
@@ -32,10 +33,13 @@ type qualityStorage interface {
 	PublishCrawlQualityEvaluation(ctx context.Context, result storage.CrawlQualityResult, expectedCurrentRevision string) (bool, *storage.CrawlQualityResult, error)
 	EnsureLegacyQualityImported(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
 	GetCrawlQualityResult(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
+	GetPublishedCrawlQualityResult(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
+	GetCrawlQualityEvaluation(ctx context.Context, sessionID, evaluationRevision string) (*storage.CrawlQualityResult, error)
 	ListCrawlQualityHistory(ctx context.Context, sessionID string) ([]storage.CrawlQualityResult, error)
 	CrawlQualityResultsForSessions(ctx context.Context, sessionIDs []string) (map[string]storage.CrawlQualityResult, error)
 	LatestTrustedFullCrawlSession(ctx context.Context, projectID, excludeSessionID string) (*storage.CrawlSession, error)
 	CrawlQualityMetrics(ctx context.Context, sessionID string, topN int) (*storage.CrawlQualityMetrics, error)
+	DistinctSuccessfulLinkedHTMLDestinations(ctx context.Context, sessionID string) (uint64, error)
 	TopPageRankURLs(ctx context.Context, sessionID string, limit int) ([]string, error)
 	CanaryPageCheck(ctx context.Context, sessionID, canaryURL string) (*storage.CanaryPageCheck, error)
 	CountMatchedPagesForURLs(ctx context.Context, sessionID string, urls []string) (int, error)
@@ -231,7 +235,7 @@ func deriveCurrentQualityReadState(ctx context.Context, qs qualityStorage, store
 	}
 	result := *stored
 	result.StaleReasons = append([]string(nil), stored.StaleReasons...)
-	if result.EvaluatorRevision != expectedQualityEvaluatorRevision(result.IsFullCrawl) {
+	if !supportedQualityEvaluatorRevision(result.IsFullCrawl, result.EvaluatorRevision) {
 		markQualityReadStale(&result, "evaluator_revision_changed")
 	}
 	if result.PageRankPredicateVersion != storage.PageRankEligiblePredicateVersion {
@@ -356,6 +360,10 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "reason must contain 3 to 500 characters")
 		return
 	}
+	actionName := "quality_re_evaluate"
+	if body.Preview {
+		actionName = "quality_link_metric_preview"
+	}
 	sess, err := s.store.GetSession(r.Context(), sessionID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "session not found")
@@ -370,10 +378,28 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusNotImplemented, "quality storage unavailable")
 		return
 	}
-	current, err := qs.EnsureLegacyQualityImported(r.Context(), sessionID)
-	if err != nil && !isNotFoundErr(err) {
-		internalError(w, r, err)
-		return
+	var current *storage.CrawlQualityResult
+	if body.Preview {
+		if !isFullCrawlSession(*sess) {
+			writeError(w, http.StatusBadRequest, "link-metric preview is only available for Full crawls")
+			return
+		}
+		if body.ExpectedEvaluationRevision == "" || body.ExpectedPageRankEvidenceRevision == "" {
+			writeError(w, http.StatusBadRequest, "preview requires expected evaluation and PageRank evidence revisions")
+			return
+		}
+		current, err = qs.GetPublishedCrawlQualityResult(r.Context(), sessionID)
+	} else {
+		current, err = qs.EnsureLegacyQualityImported(r.Context(), sessionID)
+	}
+	if err != nil {
+		if !isNotFoundErr(err) {
+			internalError(w, r, err)
+			return
+		}
+		if body.Preview {
+			current = nil
+		}
 	}
 	currentRevision := ""
 	if current != nil {
@@ -381,7 +407,7 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 	}
 	if body.ExpectedEvaluationRevision != "" && body.ExpectedEvaluationRevision != currentRevision {
 		if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
-			SessionID: sessionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r),
+			SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
 			Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
 			PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
 			Status: "conflict", OccurredAt: time.Now().UTC(),
@@ -392,8 +418,26 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		writeQualityEvaluationConflict(w, body.ExpectedEvaluationRevision, current)
 		return
 	}
+	var previewBaseline *storage.CrawlSession
+	var previewBaselineQuality *storage.CrawlQualityResult
+	if body.Preview {
+		previewBaseline, previewBaselineQuality, err = s.pinnedQualityPreviewBaseline(r.Context(), *sess, current)
+		if err != nil {
+			if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
+				SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
+				Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
+				PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
+				Status: "conflict", OccurredAt: time.Now().UTC(),
+			}); auditErr != nil {
+				internalError(w, r, auditErr)
+			} else {
+				writeError(w, http.StatusConflict, "quality preview baseline binding is unavailable")
+			}
+			return
+		}
+	}
 	evidence, err := qs.LatestPageRankEvidence(r.Context(), sessionID)
-	if err != nil && (errors.Is(err, storage.ErrNoFinalizedPageRankEvidence) || isNotFoundErr(err)) {
+	if !body.Preview && err != nil && (errors.Is(err, storage.ErrNoFinalizedPageRankEvidence) || isNotFoundErr(err)) {
 		opts, optionsErr := s.pageRankOptionsForSession(r.Context(), sessionID)
 		if optionsErr != nil {
 			internalError(w, r, optionsErr)
@@ -403,7 +447,7 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 	}
 	if err != nil {
 		if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
-			SessionID: sessionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r),
+			SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
 			Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
 			PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
 			Status: "rejected", OccurredAt: time.Now().UTC(),
@@ -414,12 +458,16 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusConflict, "finalized pagerank evidence is unavailable")
 		return
 	}
-	if evidence.State != storage.PageRankEvidenceFinalized {
+	if evidence == nil || evidence.State != storage.PageRankEvidenceFinalized {
+		evidenceRevision := ""
+		if evidence != nil {
+			evidenceRevision = evidence.AttemptID
+		}
 		if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
-			SessionID: sessionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r),
+			SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
 			Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
 			PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
-			PageRankEvidenceRevision: evidence.AttemptID, Status: "conflict", OccurredAt: time.Now().UTC(),
+			PageRankEvidenceRevision: evidenceRevision, Status: "conflict", OccurredAt: time.Now().UTC(),
 		}); auditErr != nil {
 			internalError(w, r, auditErr)
 			return
@@ -429,7 +477,7 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 	}
 	if body.ExpectedPageRankEvidenceRevision != "" && body.ExpectedPageRankEvidenceRevision != evidence.AttemptID {
 		if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
-			SessionID: sessionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r),
+			SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
 			Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
 			PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
 			PageRankEvidenceRevision: evidence.AttemptID, Status: "conflict", OccurredAt: time.Now().UTC(),
@@ -440,9 +488,28 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
 		return
 	}
+	if body.Preview {
+		storedEvidenceRevision := ""
+		if current != nil {
+			storedEvidenceRevision = current.PageRankEvidenceRevision
+		}
+		if storedEvidenceRevision != evidence.AttemptID {
+			if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
+				SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
+				Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
+				PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
+				PageRankEvidenceRevision: evidence.AttemptID, Status: "conflict", OccurredAt: time.Now().UTC(),
+			}); auditErr != nil {
+				internalError(w, r, auditErr)
+				return
+			}
+			writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
+			return
+		}
+	}
 	actionID := uuid.NewString()
 	startedAction := storage.CrawlQualityActionEvent{
-		SessionID: sessionID, ActionID: actionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r),
+		SessionID: sessionID, ActionID: actionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
 		Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
 		PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
 		PageRankEvidenceRevision: evidence.AttemptID, Status: "started", OccurredAt: time.Now().UTC(),
@@ -451,9 +518,35 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		internalError(w, r, auditErr)
 		return
 	}
+	if body.Preview {
+		result, evaluateErr := s.evaluateSessionQualityResultWithPinnedBaseline(
+			r.Context(), *sess, evidence, "admin_link_metric_preview", previewBaseline, previewBaselineQuality,
+		)
+		terminalAction := startedAction
+		terminalAction.Status = "previewed"
+		if evaluateErr != nil {
+			terminalAction.Status = "failed"
+		}
+		if result != nil {
+			terminalAction.ResultEvaluationRevision = result.EvaluationRevision
+		}
+		if auditErr := s.recordQualityAction(r.Context(), qs, terminalAction); auditErr != nil {
+			if evaluateErr != nil {
+				evaluateErr = fmt.Errorf("quality preview failed: %v; terminal audit failed: %w", evaluateErr, auditErr)
+			} else {
+				evaluateErr = auditErr
+			}
+		}
+		if evaluateErr != nil {
+			internalError(w, r, evaluateErr)
+			return
+		}
+		writeJSON(w, storage.QualityReevaluateResponse{Preview: true, Result: result, Evidence: evidence})
+		return
+	}
 	result, changed, promotionChanged, promotion, err := s.evaluateAndPublishSessionQuality(r.Context(), *sess, evidence, "admin_re_evaluate", currentRevision, body.Reason)
 	action := storage.CrawlQualityActionEvent{
-		SessionID: sessionID, ActionID: actionID, Action: "quality_re_evaluate", Source: "admin_api", Actor: qualityAuditActor(r), Reason: body.Reason,
+		SessionID: sessionID, ActionID: actionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r), Reason: body.Reason,
 		ExpectedEvaluationRevision: body.ExpectedEvaluationRevision, PreviousEvaluationRevision: currentRevision,
 		ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision, PageRankEvidenceRevision: evidence.AttemptID,
 		Status: "applied", OccurredAt: time.Now().UTC(),
@@ -490,6 +583,35 @@ func (s *Server) recordQualityAction(ctx context.Context, qs qualityStorage, eve
 	event = sanitizeQualityActionEvent(event)
 	_, err := qs.RecordQualityActionEvent(ctx, event)
 	return err
+}
+
+func (s *Server) pinnedQualityPreviewBaseline(ctx context.Context, session storage.CrawlSession, current *storage.CrawlQualityResult) (*storage.CrawlSession, *storage.CrawlQualityResult, error) {
+	if session.ProjectID == nil || current == nil || current.SessionID != session.ID || current.ProjectID != *session.ProjectID ||
+		!current.IsFullCrawl || current.BaselineSessionID == "" || current.BaselineSessionID == session.ID || current.BaselineEvaluationRevision == "" {
+		return nil, nil, fmt.Errorf("published evaluation has no pinned Full baseline")
+	}
+	baseline, err := s.store.GetSession(ctx, current.BaselineSessionID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading pinned baseline session: %w", err)
+	}
+	if baseline == nil || baseline.ID != current.BaselineSessionID || baseline.ProjectID == nil ||
+		*baseline.ProjectID != *session.ProjectID || !isFullCrawlSession(*baseline) {
+		return nil, nil, fmt.Errorf("pinned baseline session identity is not a trusted Full session")
+	}
+	qs, ok := s.qualityStore()
+	if !ok {
+		return nil, nil, fmt.Errorf("quality storage unavailable")
+	}
+	quality, err := qs.GetCrawlQualityEvaluation(ctx, current.BaselineSessionID, current.BaselineEvaluationRevision)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading pinned baseline evaluation: %w", err)
+	}
+	if quality == nil || quality.SessionID != baseline.ID || quality.ProjectID != *session.ProjectID ||
+		quality.EvaluationRevision != current.BaselineEvaluationRevision || !quality.IsFullCrawl || !quality.Trusted || quality.Stale ||
+		!supportedQualityEvaluatorRevision(true, quality.EvaluatorRevision) {
+		return nil, nil, fmt.Errorf("pinned baseline evaluation identity is not a trusted Full revision")
+	}
+	return baseline, quality, nil
 }
 
 func qualityAuditActor(r *http.Request) string {
@@ -871,6 +993,18 @@ func (s *Server) evaluateSessionQuality(ctx context.Context, sess storage.CrawlS
 }
 
 func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.CrawlSession, evidence *storage.PageRankEvidence, source string) (*storage.CrawlQualityResult, error) {
+	return s.evaluateSessionQualityResultWithRevision(ctx, sess, evidence, source, "")
+}
+
+func (s *Server) evaluateSessionQualityResultWithRevision(ctx context.Context, sess storage.CrawlSession, evidence *storage.PageRankEvidence, source, evaluatorRevision string) (*storage.CrawlQualityResult, error) {
+	return s.evaluateSessionQualityResultWithBaseline(ctx, sess, evidence, source, evaluatorRevision, nil, nil)
+}
+
+func (s *Server) evaluateSessionQualityResultWithPinnedBaseline(ctx context.Context, sess storage.CrawlSession, evidence *storage.PageRankEvidence, source string, baseline *storage.CrawlSession, baselineQuality *storage.CrawlQualityResult) (*storage.CrawlQualityResult, error) {
+	return s.evaluateSessionQualityResultWithBaseline(ctx, sess, evidence, source, qualityFullLinkedEvaluatorRevision, baseline, baselineQuality)
+}
+
+func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, sess storage.CrawlSession, evidence *storage.PageRankEvidence, source, evaluatorRevision string, pinnedBaseline *storage.CrawlSession, pinnedBaselineQuality *storage.CrawlQualityResult) (*storage.CrawlQualityResult, error) {
 	qs, ok := s.qualityStore()
 	if !ok {
 		return nil, fmt.Errorf("quality storage unavailable")
@@ -884,6 +1018,9 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 		return nil, err
 	}
 	isFull := isFullCrawlSession(sess)
+	if evaluatorRevision == "" {
+		evaluatorRevision = expectedQualityEvaluatorRevisionForSession(isFull, sess.Config)
+	}
 	now := time.Now().UTC()
 	result := storage.CrawlQualityResult{
 		SessionID:   sess.ID,
@@ -895,7 +1032,13 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 		Summary:     "Crawl data is trusted.",
 		EvaluatedAt: now,
 		Metrics:     map[string]interface{}{},
-		Source:      source, EvaluatorRevision: expectedQualityEvaluatorRevision(isFull),
+		Source:      source, EvaluatorRevision: evaluatorRevision,
+	}
+	if pinnedBaseline != nil {
+		result.BaselineSessionID = pinnedBaseline.ID
+		if pinnedBaselineQuality != nil {
+			result.BaselineEvaluationRevision = pinnedBaselineQuality.EvaluationRevision
+		}
 	}
 	applyPageRankEvidence(&result, evidence)
 	if evidence == nil || evidence.State != storage.PageRankEvidenceFinalized || evidence.PredicateVersion != storage.PageRankEligiblePredicateVersion {
@@ -982,6 +1125,16 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 	}
 	result.Metrics["html_pages"] = current.HTMLPages
 	result.Metrics["internal_links"] = current.InternalLinks
+	linkMetricName := "internal_links"
+	currentLinkCount := current.InternalLinks
+	if result.EvaluatorRevision == qualityFullLinkedEvaluatorRevision {
+		linkedDestinations, linkErr := qs.DistinctSuccessfulLinkedHTMLDestinations(ctx, sess.ID)
+		if linkErr != nil {
+			return nil, fmt.Errorf("counting current linked HTML destinations: %w", linkErr)
+		}
+		linkMetricName, currentLinkCount = "linked_html_destinations", linkedDestinations
+		result.Metrics[linkMetricName] = linkedDestinations
+	}
 	result.Metrics["status_404"] = current.Status404
 	result.Metrics["status_5xx"] = current.Status5xx
 	addFinal5xxMetrics(result.Metrics, current, settings.Status5xxPercent, settings.Status5xxMinDelta)
@@ -999,7 +1152,10 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 	canaries, _ := s.keyStore.ListProjectCanaries(projectID)
 	result.Findings = append(result.Findings, s.evaluateCanaries(ctx, qs, sess.ID, projectID, canaries, now)...)
 
-	baseline, err := qs.LatestTrustedFullCrawlSession(ctx, projectID, sess.ID)
+	baseline := pinnedBaseline
+	if baseline == nil {
+		baseline, err = qs.LatestTrustedFullCrawlSession(ctx, projectID, sess.ID)
+	}
 	if err != nil {
 		if !isNotFoundErr(err) {
 			return nil, err
@@ -1007,14 +1163,27 @@ func (s *Server) evaluateSessionQualityResult(ctx context.Context, sess storage.
 		result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "info", "no_trusted_baseline", "No trusted full-crawl baseline exists yet; this session can become the initial baseline if canaries pass.", "", 0, 0, 0, false, now))
 	} else {
 		result.BaselineSessionID = baseline.ID
-		if baselineQuality, qualityErr := qs.GetCrawlQualityResult(ctx, baseline.ID); qualityErr == nil {
+		if pinnedBaselineQuality != nil {
+			result.BaselineEvaluationRevision = pinnedBaselineQuality.EvaluationRevision
+		} else if baselineQuality, qualityErr := qs.GetCrawlQualityResult(ctx, baseline.ID); qualityErr == nil {
 			result.BaselineEvaluationRevision = baselineQuality.EvaluationRevision
 		}
 		baselineMetrics, err := qs.CrawlQualityMetrics(ctx, baseline.ID, settings.PageRankTopN)
 		if err != nil || baselineMetrics == nil {
 			return s.rejectFullCrawlWithMissingMetrics(ctx, qs, sess, *settings, result, "baseline_metrics_unavailable", now)
 		}
-		result.Findings = append(result.Findings, compareQualityMetrics(sess.ID, projectID, current, baselineMetrics, *settings, now)...)
+		baselineLinkCount := baselineMetrics.InternalLinks
+		if result.EvaluatorRevision == qualityFullLinkedEvaluatorRevision {
+			baselineLinkCount, err = qs.DistinctSuccessfulLinkedHTMLDestinations(ctx, baseline.ID)
+			if err != nil {
+				return nil, fmt.Errorf("counting baseline linked HTML destinations: %w", err)
+			}
+			result.Metrics["baseline_linked_html_destinations"] = baselineLinkCount
+		}
+		result.Findings = append(result.Findings, compareQualityMetricsWithLinkMetric(
+			sess.ID, projectID, current, baselineMetrics, linkMetricName,
+			currentLinkCount, baselineLinkCount, *settings, now,
+		)...)
 		result.Findings = append(result.Findings, s.evaluatePageRankOverlap(ctx, qs, sess.ID, projectID, baseline.ID, *settings, now)...)
 		if crawlConfigSignature(sess.Config) != crawlConfigSignature(baseline.Config) {
 			result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "warning", "crawl_config_changed", "Crawl configuration differs from the trusted baseline; compare coverage with caution.", "", 0, 0, 0, false, now))
@@ -1101,6 +1270,28 @@ func expectedQualityEvaluatorRevision(isFullCrawl bool) string {
 		return qualityEvaluatorRevision
 	}
 	return qualityDeltaEvaluatorRevision
+}
+
+func expectedQualityEvaluatorRevisionForSession(isFullCrawl bool, sessionConfig string) string {
+	if !isFullCrawl {
+		return qualityDeltaEvaluatorRevision
+	}
+	var saved struct {
+		Crawler struct {
+			QualityLinkMetricRevision string `json:"quality_link_metric_revision"`
+		} `json:"Crawler"`
+	}
+	if json.Unmarshal([]byte(sessionConfig), &saved) == nil && saved.Crawler.QualityLinkMetricRevision == config.QualityLinkMetricRevisionDistinctDestinations {
+		return qualityFullLinkedEvaluatorRevision
+	}
+	return qualityEvaluatorRevision
+}
+
+func supportedQualityEvaluatorRevision(isFullCrawl bool, revision string) bool {
+	if isFullCrawl {
+		return revision == qualityEvaluatorRevision || revision == qualityFullLinkedEvaluatorRevision
+	}
+	return revision == qualityDeltaEvaluatorRevision
 }
 
 func (s *Server) currentQualityRulesRevision(projectID string) (string, error) {
@@ -1657,10 +1848,18 @@ func crawlConfigCrawler(configJSON string) map[string]any {
 }
 
 func compareQualityMetrics(sessionID, projectID string, current, baseline *storage.CrawlQualityMetrics, settings apikeys.ProjectQualitySettings, now time.Time) []storage.CrawlQualityFinding {
+	return compareQualityMetricsWithLinkMetric(sessionID, projectID, current, baseline, "internal_links", current.InternalLinks, baseline.InternalLinks, settings, now)
+}
+
+func compareQualityMetricsWithLinkMetric(sessionID, projectID string, current, baseline *storage.CrawlQualityMetrics, linkMetric string, currentLinks, baselineLinks uint64, settings apikeys.ProjectQualitySettings, now time.Time) []storage.CrawlQualityFinding {
 	var findings []storage.CrawlQualityFinding
 	findings = append(findings, dropFinding(sessionID, projectID, "coverage_drop", "HTML page coverage dropped sharply.", "html_pages", float64(current.HTMLPages), float64(baseline.HTMLPages), settings.CoverageDropPercent, float64(settings.CoverageMinPagesDelta), true, now)...)
 	findings = append(findings, growthFinding(sessionID, projectID, "coverage_growth", "HTML page coverage grew sharply.", "html_pages", float64(current.HTMLPages), float64(baseline.HTMLPages), settings.CoverageGrowthPercent, float64(settings.CoverageMinPagesDelta), false, now)...)
-	findings = append(findings, dropFinding(sessionID, projectID, "internal_links_drop", "Internal link count dropped sharply.", "internal_links", float64(current.InternalLinks), float64(baseline.InternalLinks), settings.InternalLinksDropPercent, float64(settings.InternalLinksMinDelta), true, now)...)
+	message := "Internal link count dropped sharply."
+	if linkMetric == "linked_html_destinations" {
+		message = "Distinct linked HTML destinations dropped sharply."
+	}
+	findings = append(findings, dropFinding(sessionID, projectID, "internal_links_drop", message, linkMetric, float64(currentLinks), float64(baselineLinks), settings.InternalLinksDropPercent, float64(settings.InternalLinksMinDelta), true, now)...)
 	findings = append(findings, growthFinding(sessionID, projectID, "status_404_growth", "404 pages increased sharply.", "status_404", float64(current.Status404), float64(baseline.Status404), settings.Status404Percent, float64(settings.Status404MinDelta), false, now)...)
 	findings = append(findings, growthFinding(sessionID, projectID, "status_5xx_growth", "5xx pages increased sharply.", "status_5xx", float64(current.Status5xx), float64(baseline.Status5xx), settings.Status5xxPercent, float64(settings.Status5xxMinDelta), true, now)...)
 	findings = append(findings, growthFinding(sessionID, projectID, "noindex_growth", "Noindex pages increased sharply.", "noindex", float64(current.Noindex), float64(baseline.Noindex), settings.NoindexPercent, float64(settings.NoindexMinDelta), false, now)...)

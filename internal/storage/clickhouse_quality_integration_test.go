@@ -121,6 +121,91 @@ func TestQualityPromotionEventSequenceOrdersEqualTimestampsAcrossRetryAndRestart
 	}
 }
 
+func TestDistinctSuccessfulLinkedHTMLDestinations(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	sessionID := uuid.NewString()
+	cleanup := func() {
+		for _, table := range []string{"links", "pages"} {
+			if err := s.conn.Exec(ctx, "ALTER TABLE crawlobserver."+table+" DELETE WHERE crawl_session_id = ? SETTINGS mutations_sync = 2", sessionID); err != nil {
+				t.Logf("cleanup %s: %v", table, err)
+			}
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	now := time.Now().UTC()
+	source := "https://links.test/source"
+	destinationDirect := "https://links.test/destination-direct"
+	destination301 := "https://links.test/destination-301"
+	destination308 := "https://links.test/destination-308"
+	redirect301 := "https://links.test/old-301"
+	redirect308 := "https://links.test/old-308"
+	longRedirect := "https://links.test/old-multi"
+	longDestination := "https://links.test/final-multi"
+	badStatusDestination := "https://links.test/inconsistent-404"
+	failedSource := "https://links.test/inconsistent-source"
+	failedOnlyDestination := "https://links.test/linked-only-from-failed-source"
+	image := "https://links.test/image.png"
+	nonHTMLSourceDestination := "https://links.test/linked-from-image-source"
+	pages := []PageRow{
+		{CrawlSessionID: sessionID, URL: source, FinalURL: source, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: destinationDirect, FinalURL: destinationDirect, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: destination301, FinalURL: destination301, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: redirect301, FinalURL: destination301, StatusCode: 301, ContentType: "text/html", RedirectChain: []RedirectHopRow{{URL: redirect301, StatusCode: 301}}, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: destination308, FinalURL: destination308, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: redirect308, FinalURL: destination308, StatusCode: 308, ContentType: "text/html", RedirectChain: []RedirectHopRow{{URL: redirect308, StatusCode: 308}}, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: longDestination, FinalURL: longDestination, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: longRedirect, FinalURL: longDestination, StatusCode: 301, ContentType: "text/html", RedirectChain: []RedirectHopRow{{URL: longRedirect, StatusCode: 301}, {URL: longDestination, StatusCode: 301}}, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: badStatusDestination, FinalURL: badStatusDestination, StatusCode: 404, ContentType: "text/html", OutcomeSourceSessionID: sessionID, OutcomeFinalStatusCode: 200, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: failedSource, FinalURL: failedSource, StatusCode: 0, ContentType: "text/html", OutcomeSourceSessionID: sessionID, OutcomeFinalStatusCode: 200, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: failedOnlyDestination, FinalURL: failedOnlyDestination, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: image, FinalURL: image, StatusCode: 200, ContentType: "image/png", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: nonHTMLSourceDestination, FinalURL: nonHTMLSourceDestination, StatusCode: 200, ContentType: "text/html", CrawledAt: now},
+	}
+	if err := s.InsertPages(ctx, pages); err != nil {
+		t.Fatalf("insert pages: %v", err)
+	}
+	links := []LinkRow{
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: destinationDirect, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: destinationDirect, AnchorText: "duplicate template", IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: redirect301, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: redirect308, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: longRedirect, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: badStatusDestination, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: failedSource, TargetURL: failedOnlyDestination, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: source, TargetURL: image, IsInternal: true, CrawledAt: now},
+		{CrawlSessionID: sessionID, SourceURL: image, TargetURL: nonHTMLSourceDestination, IsInternal: true, CrawledAt: now},
+	}
+	if err := s.InsertLinks(ctx, links); err != nil {
+		t.Fatalf("insert links: %v", err)
+	}
+
+	count, err := s.DistinctSuccessfulLinkedHTMLDestinations(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("count distinct successful linked HTML destinations: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("distinct linked HTML destinations = %d, want 3", count)
+	}
+}
+
+func TestPublishedCrawlQualityReadDoesNotImportLegacyRows(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	sessionID := uuid.NewString()
+	cleanupQualitySession(t, s, sessionID)
+	t.Cleanup(func() { cleanupQualitySession(t, s, sessionID) })
+	insertLegacyQuality(t, s, qualityFixture(sessionID), nil)
+
+	if _, err := s.GetPublishedCrawlQualityResult(ctx, sessionID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("published-only getter imported or returned legacy quality: %v", err)
+	}
+	if _, err := s.getCrawlQualityCurrentPointer(ctx, sessionID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("legacy-only session gained a current quality pointer: %v", err)
+	}
+}
+
 func TestQualityActionEventSequenceOrdersSameMillisecondAfterCompactionAndRestart(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

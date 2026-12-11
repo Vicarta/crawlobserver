@@ -13,6 +13,8 @@ import (
 	"github.com/spf13/viper"
 )
 
+const QualityLinkMetricRevisionDistinctDestinations = "distinct-linked-html-destinations-v1"
+
 type Config struct {
 	Crawler       CrawlerConfig       `mapstructure:"crawler"`
 	ClickHouse    ClickHouseConfig    `mapstructure:"clickhouse"`
@@ -47,6 +49,8 @@ type TelemetryConfig struct {
 }
 
 type CrawlerConfig struct {
+	QualityLinkMetricRevision string `json:"quality_link_metric_revision,omitempty" mapstructure:"quality_link_metric_revision"`
+
 	Workers                int                          `mapstructure:"workers"`
 	Delay                  time.Duration                `mapstructure:"delay"`
 	PrimaryRequestPressure PrimaryRequestPressureConfig `mapstructure:"primary_request_pressure"`

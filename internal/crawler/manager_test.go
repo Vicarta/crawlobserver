@@ -186,6 +186,9 @@ func TestStartCrawlSerializesPreservedFullConfigAfterRequestDefaultsAndCaps(t *t
 		t.Fatal(err)
 	}
 	got := serialized.Crawler
+	if got.QualityLinkMetricRevision != config.QualityLinkMetricRevisionDistinctDestinations {
+		t.Fatalf("quality link metric revision = %q, want %q", got.QualityLinkMetricRevision, config.QualityLinkMetricRevisionDistinctDestinations)
+	}
 	if got.Workers != 4 || got.MaxPages != 777 || got.MaxDepth != 8 || got.UserAgent != "baseline-agent" || got.CrawlScope != "domain" {
 		t.Fatalf("saved profile/limits were not preserved and capped: %#v", got)
 	}
@@ -201,6 +204,28 @@ func TestStartCrawlSerializesPreservedFullConfigAfterRequestDefaultsAndCaps(t *t
 		!got.Cloudflare.Enabled || got.Cloudflare.Resolver != "api" || got.Cloudflare.APIURL != "https://runtime.test/solve" ||
 		got.Cloudflare.MaxHoldURLs != 11 || got.Cloudflare.APIKey != "" || got.PrimaryRequestPressure != pressure {
 		t.Fatalf("runtime policy was not applied to serialized config: %#v", got)
+	}
+}
+
+func TestStartCrawlDoesNotStampDeltaQualityLinkMetric(t *testing.T) {
+	manager := newTestManager(1)
+	manager.sem <- struct{}{}
+	projectID := "project-delta"
+	_, err := manager.StartCrawl(CrawlRequest{
+		Seeds: []string{"https://example.test/"}, ProjectID: &projectID,
+		Label: "Daily Delta Crawl", DeltaPlannedPages: 10, DeltaPlan: &config.DeltaPlanConfig{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct {
+		Crawler config.CrawlerConfig
+	}
+	if err := json.Unmarshal([]byte(manager.queue[0].engine.session.ToStorageRow().Config), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Crawler.QualityLinkMetricRevision != "" {
+		t.Fatalf("Daily Delta got Full-only quality link metric revision %q", saved.Crawler.QualityLinkMetricRevision)
 	}
 }
 

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,6 +23,129 @@ func TestCrawlConfigDeltaPlannedPagesPrefersDeltaMetadata(t *testing.T) {
 	configJSON := `{"Crawler":{"MaxPages":1610,"DeltaPlannedPages":70}}`
 	if got := crawlConfigDeltaPlannedPages(configJSON); got != 70 {
 		t.Fatalf("crawlConfigDeltaPlannedPages() = %d, want 70", got)
+	}
+}
+
+func TestQualityEvaluatorRevisionIsPinnedPerSession(t *testing.T) {
+	legacy := `{"Crawler":{"MaxPages":100}}`
+	stamped := `{"Crawler":{"MaxPages":100,"quality_link_metric_revision":"distinct-linked-html-destinations-v1"}}`
+	if got := expectedQualityEvaluatorRevisionForSession(true, legacy); got != qualityEvaluatorRevision {
+		t.Fatalf("unstamped Full evaluator = %q, want historical %q", got, qualityEvaluatorRevision)
+	}
+	if got := expectedQualityEvaluatorRevisionForSession(true, stamped); got != qualityFullLinkedEvaluatorRevision {
+		t.Fatalf("stamped Full evaluator = %q, want %q", got, qualityFullLinkedEvaluatorRevision)
+	}
+	if got := expectedQualityEvaluatorRevisionForSession(false, stamped); got != qualityDeltaEvaluatorRevision {
+		t.Fatalf("stamped Delta evaluator = %q, want %q", got, qualityDeltaEvaluatorRevision)
+	}
+	if !supportedQualityEvaluatorRevision(true, qualityEvaluatorRevision) || !supportedQualityEvaluatorRevision(true, qualityFullLinkedEvaluatorRevision) ||
+		supportedQualityEvaluatorRevision(false, qualityEvaluatorRevision) {
+		t.Fatal("historical Full or stamped Full evaluator compatibility changed")
+	}
+	if crawlConfigSignature(legacy) != crawlConfigSignature(stamped) {
+		t.Fatal("quality metric version marker changed the crawl configuration signature")
+	}
+}
+
+func TestFullQualityLinkDropUsesDistinctDestinationMetricWithExistingThresholds(t *testing.T) {
+	settings := apikeys.DefaultProjectQualitySettings("project-astro")
+	settings.InternalLinksDropPercent = 25
+	settings.InternalLinksMinDelta = 10
+	metrics := &storage.CrawlQualityMetrics{HTMLPages: 100, InternalLinks: 10000}
+	findings := compareQualityMetricsWithLinkMetric("session-1", "project-astro", metrics, metrics,
+		"linked_html_destinations", 75, 100, settings, time.Now())
+	if !hasFinding(findings, "internal_links_drop") {
+		t.Fatalf("exact 25%% destination drop should use the existing threshold, got %#v", findings)
+	}
+	for _, finding := range findings {
+		if finding.FindingType == "internal_links_drop" && (finding.Metric != "linked_html_destinations" || finding.ThresholdValue != 25 || finding.CurrentValue != 75 || finding.BaselineValue != 100) {
+			t.Fatalf("destination finding lost metric or threshold provenance: %#v", finding)
+		}
+	}
+	findings = compareQualityMetricsWithLinkMetric("session-1", "project-astro", metrics, metrics,
+		"linked_html_destinations", 26, 35, settings, time.Now())
+	if hasFinding(findings, "internal_links_drop") {
+		t.Fatalf("drop below the minimum existing absolute delta should not block: %#v", findings)
+	}
+	findings = compareQualityMetricsWithLinkMetric("session-1", "project-astro", metrics, metrics,
+		"linked_html_destinations", 25, 35, settings, time.Now())
+	if !hasFinding(findings, "internal_links_drop") {
+		t.Fatalf("minimum absolute delta should trigger when the percent threshold is also crossed: %#v", findings)
+	}
+	findings = compareQualityMetricsWithLinkMetric("session-1", "project-astro", metrics, metrics,
+		"linked_html_destinations", 90, 100, settings, time.Now())
+	if hasFinding(findings, "internal_links_drop") {
+		t.Fatalf("minimum delta alone should not bypass the existing percent threshold: %#v", findings)
+	}
+}
+
+func TestStampedFullEvaluationUsesVersionedLinkMetricAndFailsClosedOnEmptyBaseline(t *testing.T) {
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyStore.Close()
+	project, err := keyStore.CreateProject("link-metric")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, currentID, baselineID := project.ID, "session-link-metric", "baseline-link-metric"
+	settings := apikeys.DefaultProjectQualitySettings(projectID)
+	settings.InternalLinksDropPercent = 25
+	settings.InternalLinksMinDelta = 10
+	if _, err := keyStore.SaveProjectQualitySettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	evidence := &storage.PageRankEvidence{SessionID: currentID, AttemptID: "evidence", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion}
+	baseline := &storage.CrawlSession{ID: baselineID, ProjectID: &projectID, Status: "completed"}
+	store := qualityServerStore{
+		mockStore: &mockStore{},
+		qualityGateMock: qualityGateMock{
+			metrics:            &storage.CrawlQualityMetrics{HTMLPages: 100, InternalLinks: 10000},
+			linkedDestinations: map[string]uint64{currentID: 75, baselineID: 100},
+			evidence:           evidence, trustedBaseline: baseline,
+		},
+	}
+	srv := &Server{store: store, keyStore: keyStore}
+	session := storage.CrawlSession{ID: currentID, ProjectID: &projectID, Status: "completed", Config: `{"Crawler":{"quality_link_metric_revision":"distinct-linked-html-destinations-v1"}}`}
+	result, err := srv.evaluateSessionQualityResult(context.Background(), session, evidence, "scheduler")
+	if err != nil || result.EvaluatorRevision != qualityFullLinkedEvaluatorRevision || !hasFinding(result.Findings, "internal_links_drop") ||
+		result.Metrics["internal_links"] != uint64(10000) || result.Metrics["linked_html_destinations"] != uint64(75) {
+		t.Fatalf("stamped Full did not evaluate destination metric: result=%#v err=%v", result, err)
+	}
+
+	store.qualityGateMock.linkedDestinations[baselineID] = 0
+	srv.store = store
+	result, err = srv.evaluateSessionQualityResult(context.Background(), session, evidence, "preview")
+	if err != nil || !result.Trusted || hasFinding(result.Findings, "baseline_link_destinations_unavailable") {
+		t.Fatalf("zero successful destinations with raw anchors was treated as missing evidence: result=%#v err=%v", result, err)
+	}
+	baselineQueryErr := errors.New("baseline link query failed")
+	store.qualityGateMock.linkedDestinationsErrors = map[string]error{baselineID: baselineQueryErr}
+	srv.store = store
+	result, err = srv.evaluateSessionQualityResult(context.Background(), session, evidence, "preview")
+	if result != nil || !errors.Is(err, baselineQueryErr) || !strings.Contains(err.Error(), "baseline linked HTML destinations") {
+		t.Fatalf("baseline query failure should return no revision and a wrapped error: result=%#v err=%v", result, err)
+	}
+	delete(store.qualityGateMock.linkedDestinationsErrors, baselineID)
+	srv.store = store
+	result, err = srv.evaluateSessionQualityResult(context.Background(), session, evidence, "preview")
+	if err != nil || result == nil || hasFinding(result.Findings, "baseline_link_destinations_unavailable") {
+		t.Fatalf("healthy retry after baseline query failure did not produce an evaluation: result=%#v err=%v", result, err)
+	}
+	currentQueryErr := errors.New("current link query failed")
+	store.qualityGateMock.linkedDestinationsErrors = map[string]error{currentID: currentQueryErr}
+	srv.store = store
+	result, err = srv.evaluateSessionQualityResult(context.Background(), session, evidence, "preview")
+	if result != nil || !errors.Is(err, currentQueryErr) || !strings.Contains(err.Error(), "current linked HTML destinations") {
+		t.Fatalf("current query failure should return no revision and a wrapped error: result=%#v err=%v", result, err)
+	}
+
+	legacy := session
+	legacy.Config = `{"Crawler":{"MaxPages":100}}`
+	result, err = srv.evaluateSessionQualityResult(context.Background(), legacy, evidence, "scheduler")
+	if err != nil || result.EvaluatorRevision != qualityEvaluatorRevision || hasFinding(result.Findings, "internal_links_drop") {
+		t.Fatalf("unstamped Full did not retain v2 raw-anchor behavior: result=%#v err=%v", result, err)
 	}
 }
 
@@ -657,6 +781,283 @@ func TestReevaluateQualityRequiresExplicitConfirmation(t *testing.T) {
 	(&Server{}).handleReevaluateSessionQuality(recorder, req)
 	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "confirm must be true") {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestReevaluateQualityPreviewDoesNotPublishOrPromote(t *testing.T) {
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyStore.Close()
+	sessionID, baselineID, projectID, evidenceID, currentRevision := "session-preview", "baseline-preview", "project-preview", "evidence-preview", "stored-v2"
+	baselineRevision := "baseline-eval-v2"
+	actions := []storage.CrawlQualityActionEvent{}
+	publishes := []string{}
+	promotions := []storage.CrawlQualityPromotionEvent{}
+	publishedReads, latestBaselineReads := 0, 0
+	legacyImportCalls := 0
+	currentReads := []string{}
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID:  {ID: sessionID, ProjectID: &projectID, Status: "completed", PagesCrawled: 10},
+			baselineID: {ID: baselineID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{
+				SessionID: sessionID, ProjectID: projectID, EvaluationRevision: currentRevision,
+				PageRankEvidenceRevision: evidenceID, IsFullCrawl: true,
+				BaselineSessionID: baselineID, BaselineEvaluationRevision: baselineRevision,
+			},
+			actions: &actions, publishes: &publishes, promotions: &promotions,
+			metrics:            &storage.CrawlQualityMetrics{HTMLPages: 10, InternalLinks: 500},
+			linkedDestinations: map[string]uint64{sessionID: 100},
+			evidence:           &storage.PageRankEvidence{SessionID: sessionID, AttemptID: evidenceID, State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+			evaluations: map[string]map[string]*storage.CrawlQualityResult{
+				baselineID: {baselineRevision: {
+					SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision,
+					EvaluatorRevision: qualityEvaluatorRevision, IsFullCrawl: true, Trusted: true, Status: "trusted",
+				}},
+			},
+			publishedReads: &publishedReads, currentReads: &currentReads, latestBaselineReads: &latestBaselineReads,
+			legacyImportCalls: &legacyImportCalls,
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"inspect historical link metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-preview"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager(), keyStore: keyStore}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("preview response = %d %s", recorder.Code, recorder.Body.String())
+	}
+	var response storage.QualityReevaluateResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Preview || response.Changed || response.PromotionChanged || response.Promotion != nil || response.Result == nil ||
+		response.Result.EvaluatorRevision != qualityFullLinkedEvaluatorRevision ||
+		response.Result.BaselineSessionID != baselineID || response.Result.BaselineEvaluationRevision != baselineRevision ||
+		response.Result.Metrics["internal_links"] != float64(500) || response.Result.Metrics["linked_html_destinations"] != float64(100) {
+		t.Fatalf("preview result = %#v", response)
+	}
+	if len(publishes) != 0 || len(promotions) != 0 || len(actions) != 2 || actions[0].Status != "started" || actions[1].Status != "previewed" ||
+		actions[0].Action != "quality_link_metric_preview" || actions[1].Action != "quality_link_metric_preview" {
+		t.Fatalf("preview mutated quality or snapshot state: publishes=%#v promotions=%#v actions=%#v", publishes, promotions, actions)
+	}
+	if store.currentForSession(sessionID).EvaluationRevision != currentRevision {
+		t.Fatal("preview changed the existing quality pointer")
+	}
+	if publishedReads != 1 || len(currentReads) != 0 || legacyImportCalls != 0 || latestBaselineReads != 0 {
+		t.Fatalf("preview used an importing or fallback read: published=%d legacy=%#v imports=%d latest_baseline=%d", publishedReads, currentReads, legacyImportCalls, latestBaselineReads)
+	}
+}
+
+func TestReevaluateQualityPreviewFailsClosedWhenLinkMetricIsUnavailable(t *testing.T) {
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyStore.Close()
+	sessionID, baselineID, projectID := "session-preview-missing", "baseline-preview-missing", "project-preview"
+	baselineRevision := "baseline-eval-preview-missing"
+	actions := []storage.CrawlQualityActionEvent{}
+	publishes := []string{}
+	promotions := []storage.CrawlQualityPromotionEvent{}
+	legacyImportCalls := 0
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID:  {ID: sessionID, ProjectID: &projectID, Status: "completed", PagesCrawled: 10},
+			baselineID: {ID: baselineID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{
+				SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "stored-v2", IsFullCrawl: true,
+				PageRankEvidenceRevision: "evidence",
+				BaselineSessionID:        baselineID, BaselineEvaluationRevision: baselineRevision,
+			},
+			actions: &actions, publishes: &publishes, promotions: &promotions, legacyImportCalls: &legacyImportCalls,
+			metrics:               &storage.CrawlQualityMetrics{HTMLPages: 10, InternalLinks: 500},
+			linkedDestinationsErr: errors.New("link data unavailable"),
+			evidence:              &storage.PageRankEvidence{SessionID: sessionID, AttemptID: "evidence", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+			evaluations: map[string]map[string]*storage.CrawlQualityResult{baselineID: {baselineRevision: {
+				SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision, EvaluatorRevision: qualityEvaluatorRevision, IsFullCrawl: true, Trusted: true,
+			}}},
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"inspect missing link metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager(), keyStore: keyStore}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusInternalServerError ||
+		len(publishes) != 0 || len(promotions) != 0 || len(actions) != 2 ||
+		actions[0].Status != "started" || actions[1].Status != "failed" ||
+		actions[0].Action != "quality_link_metric_preview" || actions[1].Action != "quality_link_metric_preview" ||
+		legacyImportCalls != 0 || store.currentForSession(sessionID).EvaluationRevision != "stored-v2" {
+		t.Fatalf("missing metric did not fail audit-only preview without publication: status=%d imports=%d publishes=%#v promotions=%#v actions=%#v body=%s", recorder.Code, legacyImportCalls, publishes, promotions, actions, recorder.Body.String())
+	}
+}
+
+func TestReevaluateQualityPreviewDoesNotAdoptMissingEvidence(t *testing.T) {
+	sessionID, baselineID, projectID := "session-preview-evidence", "baseline-preview-evidence", "project-preview"
+	baselineRevision := "baseline-preview-evidence-revision"
+	adoptCalls := 0
+	legacyImportCalls := 0
+	actions := []storage.CrawlQualityActionEvent{}
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID:  {ID: sessionID, ProjectID: &projectID, Status: "completed"},
+			baselineID: {ID: baselineID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{
+				SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "stored-v2", IsFullCrawl: true,
+				BaselineSessionID: baselineID, BaselineEvaluationRevision: baselineRevision,
+			},
+			actions:           &actions,
+			adoptCalls:        &adoptCalls,
+			legacyImportCalls: &legacyImportCalls,
+			evaluations: map[string]map[string]*storage.CrawlQualityResult{baselineID: {baselineRevision: {
+				SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision,
+				EvaluatorRevision: qualityEvaluatorRevision, IsFullCrawl: true, Trusted: true,
+			}}},
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"inspect missing evidence","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"missing-evidence"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager()}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusConflict || adoptCalls != 0 || legacyImportCalls != 0 || len(actions) != 1 || actions[0].Action != "quality_link_metric_preview" {
+		t.Fatalf("preview adopted unfinalized evidence: status=%d adopt_calls=%d imports=%d body=%s", recorder.Code, adoptCalls, legacyImportCalls, recorder.Body.String())
+	}
+}
+
+func TestReevaluateQualityPreviewRequiresExpectedEvaluationRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		expectedRevision string
+		wantStatus       int
+		wantAudit        bool
+	}{
+		{name: "missing", wantStatus: http.StatusBadRequest},
+		{name: "wrong", expectedRevision: "stale-revision", wantStatus: http.StatusConflict, wantAudit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionID, projectID := "session-preview-revision", "project-preview"
+			actions := []storage.CrawlQualityActionEvent{}
+			store := qualityServerStore{
+				mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+					sessionID: {ID: sessionID, ProjectID: &projectID, Status: "completed"},
+				}},
+				qualityGateMock: qualityGateMock{
+					current: &storage.CrawlQualityResult{SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "current-revision", IsFullCrawl: true},
+					actions: &actions,
+				},
+			}
+			body := fmt.Sprintf(`{"confirm":true,"preview":true,"reason":"check expected revision","expected_evaluation_revision":%q,"expected_pagerank_evidence_revision":%q}`, tc.expectedRevision, "evidence")
+			req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(body))
+			req.SetPathValue("id", sessionID)
+			recorder := httptest.NewRecorder()
+			(&Server{store: store, manager: newMockManager()}).handleReevaluateSessionQuality(recorder, req)
+			if recorder.Code != tc.wantStatus || (len(actions) > 0) != tc.wantAudit {
+				t.Fatalf("preview revision response=%d actions=%#v body=%s", recorder.Code, actions, recorder.Body.String())
+			}
+			if tc.wantAudit && actions[0].Action != "quality_link_metric_preview" {
+				t.Fatalf("conflict audit action = %q", actions[0].Action)
+			}
+		})
+	}
+}
+
+func TestReevaluateQualityPreviewRejectsWrongEvidenceRevision(t *testing.T) {
+	sessionID, baselineID, projectID := "session-preview-wrong-evidence", "baseline-preview-wrong-evidence", "project-preview"
+	baselineRevision := "baseline-eval-wrong-evidence"
+	actions := []storage.CrawlQualityActionEvent{}
+	latestBaselineReads := 0
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID:  {ID: sessionID, ProjectID: &projectID, Status: "completed"},
+			baselineID: {ID: baselineID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{
+				SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "current-revision", IsFullCrawl: true,
+				BaselineSessionID: baselineID, BaselineEvaluationRevision: baselineRevision,
+			},
+			actions: &actions, latestBaselineReads: &latestBaselineReads,
+			evidence: &storage.PageRankEvidence{SessionID: sessionID, AttemptID: "actual-evidence", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+			evaluations: map[string]map[string]*storage.CrawlQualityResult{baselineID: {baselineRevision: {
+				SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision,
+				EvaluatorRevision: qualityEvaluatorRevision, IsFullCrawl: true, Trusted: true,
+			}}},
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"check evidence revision","expected_evaluation_revision":"current-revision","expected_pagerank_evidence_revision":"wrong-evidence"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager()}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusConflict || len(actions) != 1 || actions[0].Action != "quality_link_metric_preview" || latestBaselineReads != 0 {
+		t.Fatalf("preview evidence conflict response=%d actions=%#v latest_baseline_reads=%d body=%s", recorder.Code, actions, latestBaselineReads, recorder.Body.String())
+	}
+}
+
+func TestReevaluateQualityPreviewRequiresEvidenceBoundByCurrentQuality(t *testing.T) {
+	sessionID, baselineID, projectID := "session-preview-stale-evidence", "baseline-preview-stale-evidence", "project-preview"
+	baselineRevision := "baseline-eval-stale-evidence"
+	actions := []storage.CrawlQualityActionEvent{}
+	legacyImportCalls := 0
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID:  {ID: sessionID, ProjectID: &projectID, Status: "completed"},
+			baselineID: {ID: baselineID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{
+				SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "current-revision", IsFullCrawl: true,
+				PageRankEvidenceRevision: "older-evidence", BaselineSessionID: baselineID, BaselineEvaluationRevision: baselineRevision,
+			},
+			actions: &actions, legacyImportCalls: &legacyImportCalls,
+			evidence: &storage.PageRankEvidence{SessionID: sessionID, AttemptID: "actual-evidence", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+			evaluations: map[string]map[string]*storage.CrawlQualityResult{baselineID: {baselineRevision: {
+				SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision,
+				EvaluatorRevision: qualityEvaluatorRevision, IsFullCrawl: true, Trusted: true,
+			}}},
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"check stored evidence binding","expected_evaluation_revision":"current-revision","expected_pagerank_evidence_revision":"actual-evidence"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager()}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusConflict || len(actions) != 1 || actions[0].Status != "conflict" ||
+		actions[0].Action != "quality_link_metric_preview" || legacyImportCalls != 0 {
+		t.Fatalf("preview ignored the stored evidence binding: response=%d imports=%d actions=%#v body=%s", recorder.Code, legacyImportCalls, actions, recorder.Body.String())
+	}
+}
+
+func TestReevaluateQualityPreviewDoesNotSelectFallbackBaseline(t *testing.T) {
+	sessionID, projectID := "session-preview-no-baseline", "project-preview"
+	actions := []storage.CrawlQualityActionEvent{}
+	latestBaselineReads := 0
+	store := qualityServerStore{
+		mockStore: &mockStore{getSessionByID: map[string]*storage.CrawlSession{
+			sessionID: {ID: sessionID, ProjectID: &projectID, Status: "completed"},
+		}},
+		qualityGateMock: qualityGateMock{
+			current: &storage.CrawlQualityResult{SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "current-revision", IsFullCrawl: true},
+			actions: &actions, latestBaselineReads: &latestBaselineReads,
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/quality/re-evaluate", strings.NewReader(
+		`{"confirm":true,"preview":true,"reason":"check original baseline","expected_evaluation_revision":"current-revision","expected_pagerank_evidence_revision":"evidence"}`))
+	req.SetPathValue("id", sessionID)
+	recorder := httptest.NewRecorder()
+	(&Server{store: store, manager: newMockManager()}).handleReevaluateSessionQuality(recorder, req)
+	if recorder.Code != http.StatusConflict || len(actions) != 1 || actions[0].Action != "quality_link_metric_preview" || latestBaselineReads != 0 {
+		t.Fatalf("preview without pinned baseline response=%d actions=%#v latest_baseline_reads=%d body=%s", recorder.Code, actions, latestBaselineReads, recorder.Body.String())
 	}
 }
 
@@ -1473,20 +1874,28 @@ func hasFinding(findings []storage.CrawlQualityFinding, findingType string) bool
 }
 
 type qualityGateMock struct {
-	matched          int
-	metrics          *storage.CrawlQualityMetrics
-	current          *storage.CrawlQualityResult
-	currents         map[string]*storage.CrawlQualityResult
-	actions          *[]storage.CrawlQualityActionEvent
-	actionErr        error
-	evidence         *storage.PageRankEvidence
-	evidences        map[string]*storage.PageRankEvidence
-	adoptCalls       *int
-	publishes        *[]string
-	promotions       *[]storage.CrawlQualityPromotionEvent
-	promotionErr     error
-	trustedBaseline  *storage.CrawlSession
-	trustedBaselines map[string]*storage.CrawlSession
+	matched                  int
+	metrics                  *storage.CrawlQualityMetrics
+	linkedDestinations       map[string]uint64
+	linkedDestinationsErr    error
+	linkedDestinationsErrors map[string]error
+	evaluations              map[string]map[string]*storage.CrawlQualityResult
+	publishedReads           *int
+	legacyImportCalls        *int
+	currentReads             *[]string
+	latestBaselineReads      *int
+	current                  *storage.CrawlQualityResult
+	currents                 map[string]*storage.CrawlQualityResult
+	actions                  *[]storage.CrawlQualityActionEvent
+	actionErr                error
+	evidence                 *storage.PageRankEvidence
+	evidences                map[string]*storage.PageRankEvidence
+	adoptCalls               *int
+	publishes                *[]string
+	promotions               *[]storage.CrawlQualityPromotionEvent
+	promotionErr             error
+	trustedBaseline          *storage.CrawlSession
+	trustedBaselines         map[string]*storage.CrawlSession
 }
 
 func (m qualityGateMock) UpsertCrawlQualityResult(context.Context, storage.CrawlQualityResult) error {
@@ -1508,15 +1917,39 @@ func (m qualityGateMock) PublishCrawlQualityEvaluation(_ context.Context, result
 }
 
 func (m qualityGateMock) EnsureLegacyQualityImported(_ context.Context, sessionID string) (*storage.CrawlQualityResult, error) {
+	if m.legacyImportCalls != nil {
+		*m.legacyImportCalls++
+	}
 	return m.currentForSession(sessionID), nil
 }
 
 func (m qualityGateMock) GetCrawlQualityResult(_ context.Context, sessionID string) (*storage.CrawlQualityResult, error) {
+	if m.currentReads != nil {
+		*m.currentReads = append(*m.currentReads, sessionID)
+	}
 	current := m.currentForSession(sessionID)
 	if current == nil {
 		return nil, sql.ErrNoRows
 	}
 	return current, nil
+}
+
+func (m qualityGateMock) GetPublishedCrawlQualityResult(_ context.Context, sessionID string) (*storage.CrawlQualityResult, error) {
+	if m.publishedReads != nil {
+		*m.publishedReads++
+	}
+	current := m.currentForSession(sessionID)
+	if current == nil {
+		return nil, sql.ErrNoRows
+	}
+	return current, nil
+}
+
+func (m qualityGateMock) GetCrawlQualityEvaluation(_ context.Context, sessionID, revision string) (*storage.CrawlQualityResult, error) {
+	if result := m.evaluations[sessionID][revision]; result != nil {
+		return result, nil
+	}
+	return nil, sql.ErrNoRows
 }
 
 func (m qualityGateMock) currentForSession(sessionID string) *storage.CrawlQualityResult {
@@ -1535,6 +1968,9 @@ func (m qualityGateMock) CrawlQualityResultsForSessions(context.Context, []strin
 }
 
 func (m qualityGateMock) LatestTrustedFullCrawlSession(_ context.Context, _ string, excludeSessionID string) (*storage.CrawlSession, error) {
+	if m.latestBaselineReads != nil {
+		*m.latestBaselineReads++
+	}
 	if m.trustedBaselines != nil {
 		if baseline := m.trustedBaselines[excludeSessionID]; baseline != nil {
 			return baseline, nil
@@ -1676,6 +2112,16 @@ func (m qualityGateMock) CrawlQualityMetrics(context.Context, string, int) (*sto
 		metrics.FinalPages = metrics.HTMLPages
 	}
 	return &metrics, nil
+}
+
+func (m qualityGateMock) DistinctSuccessfulLinkedHTMLDestinations(_ context.Context, sessionID string) (uint64, error) {
+	if err := m.linkedDestinationsErrors[sessionID]; err != nil {
+		return 0, err
+	}
+	if m.linkedDestinationsErr != nil {
+		return 0, m.linkedDestinationsErr
+	}
+	return m.linkedDestinations[sessionID], nil
 }
 
 func (m qualityGateMock) TopPageRankURLs(context.Context, string, int) ([]string, error) {

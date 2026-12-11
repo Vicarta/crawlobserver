@@ -336,6 +336,7 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 			cfg.Crawler.JSRender.PageTimeout = d
 		}
 	}
+	setQualityLinkMetricRevision(&cfg.Crawler, req.Label)
 
 	sessionSeeds := req.Seeds
 	if len(req.SessionSeedURLs) > 0 {
@@ -634,6 +635,9 @@ func (m *Manager) ResumeCrawl(sessionID string, overrides *CrawlRequest) (string
 		}
 		cfg.Crawler = crawlerCfg
 	}
+	if fullRecrawl {
+		setQualityLinkMetricRevision(&cfg.Crawler, originalSession.Label)
+	}
 	engine := NewEngine(&cfg, m.store)
 	engine.excludePatterns = cfg.Crawler.ExcludePatterns
 	engine.sitemapOnly = cfg.Crawler.CrawlSitemapOnly
@@ -701,6 +705,19 @@ func (m *Manager) ResumeCrawl(sessionID string, overrides *CrawlRequest) (string
 	}
 
 	return runSessionID, nil
+}
+
+func setQualityLinkMetricRevision(cfg *config.CrawlerConfig, label string) {
+	if cfg == nil {
+		return
+	}
+	isDelta := strings.Contains(strings.ToLower(strings.TrimSpace(label)), "daily delta") ||
+		cfg.DeltaPlan != nil || cfg.DeltaPlannedPages > 0
+	if isDelta {
+		cfg.QualityLinkMetricRevision = ""
+		return
+	}
+	cfg.QualityLinkMetricRevision = config.QualityLinkMetricRevisionDistinctDestinations
 }
 
 // RetryFailed retries pages with status_code = 0 (fetch errors) or a specific status code.
