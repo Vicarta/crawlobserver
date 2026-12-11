@@ -373,6 +373,7 @@ func (m *Manager) StartCrawl(req CrawlRequest) (string, error) {
 	engine.sitemapOnly = cfg.Crawler.CrawlSitemapOnly
 	// Fetch sitemaps: default true; forced true when sitemapOnly
 	engine.fetchSitemaps = boolValue(cfg.Crawler.FetchSitemaps, true) || engine.sitemapOnly
+	engine.scheduleSitemaps = engine.fetchSitemaps && !engine.sitemapOnly && !isDeltaCrawl(req.Label, &cfg.Crawler)
 
 	// External link checking: default true
 	engine.checkExternal = boolValue(cfg.Crawler.CheckExternalLinks, true)
@@ -647,6 +648,7 @@ func (m *Manager) ResumeCrawl(sessionID string, overrides *CrawlRequest) (string
 	} else {
 		engine.fetchSitemaps = false
 	}
+	engine.scheduleSitemaps = fullRecrawl && engine.fetchSitemaps && !engine.sitemapOnly && !isDeltaCrawl(originalSession.Label, &cfg.Crawler)
 
 	runSessionID := sessionID
 	if fullRecrawl {
@@ -711,13 +713,16 @@ func setQualityLinkMetricRevision(cfg *config.CrawlerConfig, label string) {
 	if cfg == nil {
 		return
 	}
-	isDelta := strings.Contains(strings.ToLower(strings.TrimSpace(label)), "daily delta") ||
-		cfg.DeltaPlan != nil || cfg.DeltaPlannedPages > 0
-	if isDelta {
+	if isDeltaCrawl(label, cfg) {
 		cfg.QualityLinkMetricRevision = ""
 		return
 	}
 	cfg.QualityLinkMetricRevision = config.QualityLinkMetricRevisionDistinctDestinations
+}
+
+func isDeltaCrawl(label string, cfg *config.CrawlerConfig) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(label)), "daily delta") ||
+		(cfg != nil && (cfg.DeltaPlan != nil || cfg.DeltaPlannedPages > 0))
 }
 
 // RetryFailed retries pages with status_code = 0 (fetch errors) or a specific status code.

@@ -48,6 +48,8 @@ type Engine struct {
 	pagesCrawled    atomic.Int64
 	lastProgressAt  atomic.Int64
 	maxPages        int64
+	seedCount       int
+	sitemapSeedURLs []string
 	discoveryMu     sync.Mutex
 	discoveredPages int
 	phase           atomic.Value // string: current phase ("fetching_sitemaps", "crawling", "")
@@ -66,6 +68,7 @@ type Engine struct {
 
 	sitemapOnly      bool
 	fetchSitemaps    bool
+	scheduleSitemaps bool
 	sitemapURLSet    map[string]bool // URLs found in sitemaps, for priority boost
 	checkExternal    bool
 	externalWorkers  int
@@ -537,17 +540,20 @@ func (e *Engine) persistInitialSitemapObservation() error {
 
 // seedFrontier normalizes seed URLs and adds them to the frontier queue.
 func (e *Engine) seedFrontier(seeds []string) {
+	e.seedCount = len(seeds)
 	for i, seed := range seeds {
 		normalized, err := normalizer.Normalize(seed)
 		if err != nil {
 			applog.Warnf("crawler", "skipping invalid seed %q: %v", seed, err)
 			continue
 		}
-		e.front.Add(frontier.CrawlURL{
+		if e.front.Add(frontier.CrawlURL{
 			URL:      normalized,
 			Priority: i,
 			Depth:    0,
-		})
+		}) && e.scheduleSitemaps {
+			e.sitemapSeedURLs = append(e.sitemapSeedURLs, normalized)
+		}
 	}
 }
 
@@ -2032,7 +2038,80 @@ func (e *Engine) discoverAndPersistSitemaps() {
 			}
 		}
 		applog.Infof("crawler", "Sitemap-only mode: enqueued %d URLs from sitemaps", added)
+	} else if e.scheduleSitemaps && len(sitemapURLRows) > 0 {
+		e.scheduleFullCrawlSitemapURLs(sitemapURLRows)
 	}
+}
+
+func (e *Engine) scheduleFullCrawlSitemapURLs(sitemapURLRows []storage.SitemapURLRow) {
+	var dispositionRows []storage.SitemapDispositionRow
+	seedURLs := make(map[string]struct{}, len(e.sitemapSeedURLs))
+	for _, seedURL := range e.sitemapSeedURLs {
+		seedURLs[seedURL] = struct{}{}
+	}
+	processedURLs := make(map[string]struct{})
+	eligibleSeedCount := e.fullCrawlSitemapSeedCount()
+	scheduledSitemapCount := int64(0)
+	for _, row := range sitemapURLRows {
+		if e.ctx.Err() != nil {
+			break
+		}
+		normalized, err := normalizer.NormalizeAbsoluteHTTPURL(row.Loc)
+		if err != nil || !e.isInScope(normalized) || e.isExcluded(normalized) {
+			continue
+		}
+		if _, isSeed := seedURLs[normalized]; isSeed {
+			continue
+		}
+		if _, alreadyProcessed := processedURLs[normalized]; alreadyProcessed {
+			continue
+		}
+		processedURLs[normalized] = struct{}{}
+		if budget := e.cfg.Crawler.DiscoveryBudget; budget != nil && e.discoveredPages >= *budget {
+			continue
+		}
+		pageLimitReached := e.maxPages > 0 && e.pagesCrawled.Load()+int64(eligibleSeedCount)+scheduledSitemapCount >= e.maxPages
+		if pageLimitReached {
+			dispositionRows = append(dispositionRows, e.advanceSitemapDisposition(normalized, storage.SitemapDispositionLimitInterrupted, "max_pages", time.Now().UTC())...)
+			continue
+		}
+		if e.cfg.Crawler.RespectRobots && !e.robots.IsAllowed(normalized) {
+			dispositionRows = append(dispositionRows, e.advanceSitemapDisposition(normalized, storage.SitemapDispositionRobotsBlocked, "robots_blocked", time.Now().UTC())...)
+			continue
+		}
+		if e.ctx.Err() != nil {
+			break
+		}
+
+		// Sitemap scheduling runs during prefetch before worker discovery starts.
+		added := e.front.Add(frontier.CrawlURL{
+			URL: normalized, Priority: e.seedCount, Depth: 1, FoundOn: row.SitemapURL,
+		})
+		if added {
+			e.discoveredPages++
+			scheduledSitemapCount++
+			dispositionRows = append(dispositionRows, e.advanceSitemapDisposition(normalized, storage.SitemapDispositionQueued, "full_crawl_sitemap_scheduled", time.Now().UTC())...)
+		}
+	}
+	if len(dispositionRows) > 0 {
+		ctx, cancel := fullCrawlSitemapDispositionFlushContext(e.ctx)
+		defer cancel()
+		e.insertSitemapDispositionRows(ctx, dispositionRows)
+	}
+}
+
+func fullCrawlSitemapDispositionFlushContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
+}
+
+func (e *Engine) fullCrawlSitemapSeedCount() int {
+	count := 0
+	for _, seedURL := range e.sitemapSeedURLs {
+		if !e.cfg.Crawler.RespectRobots || e.robots.IsAllowed(seedURL) {
+			count++
+		}
+	}
+	return count
 }
 
 // persistRobotsData saves cached robots.txt data to storage.

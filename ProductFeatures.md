@@ -163,6 +163,10 @@ ClickHouse-сховище, вебінтерфейс, REST API, CLI та desktop 
 - Один або кілька seed URL.
 - Збереження HTML сторінок у стиснутому вигляді.
 - Отримання sitemap та окремий sitemap-only crawl mode.
+- Нові Full Crawl ставлять у frontier придатні sitemap URL навіть без inbound
+  links; діють scope, excludes, robots, MaxPages, MaxDepth і DiscoveryBudget.
+  Daily Delta, звичайні resume/retry/rescan та вимкнене отримання sitemap не
+  змінюють свій режим.
 - Дотримання `robots.txt` або явне admin-controlled ігнорування.
 - URL exclude patterns; посилання зберігаються навіть тоді, коли target не
   допускається до crawl.

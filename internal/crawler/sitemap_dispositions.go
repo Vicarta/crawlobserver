@@ -59,9 +59,13 @@ func (e *Engine) initializeSitemapDispositions(ctx context.Context, evidence []s
 }
 
 func (e *Engine) recordSitemapDisposition(rawURL string, state storage.SitemapDispositionState, reason string, observedAt time.Time) {
+	e.insertSitemapDispositionRows(e.ctx, e.advanceSitemapDisposition(rawURL, state, reason, observedAt))
+}
+
+func (e *Engine) advanceSitemapDisposition(rawURL string, state storage.SitemapDispositionState, reason string, observedAt time.Time) []storage.SitemapDispositionRow {
 	normalized, err := normalizer.Normalize(rawURL)
 	if err != nil {
-		return
+		return nil
 	}
 	e.sitemapDispositionMu.Lock()
 	identityKeys := append([]string(nil), e.sitemapIdentityURLs[normalized]...)
@@ -77,7 +81,7 @@ func (e *Engine) recordSitemapDisposition(rawURL string, state storage.SitemapDi
 		rows = append(rows, row)
 	}
 	e.sitemapDispositionMu.Unlock()
-	e.insertSitemapDispositionRows(e.ctx, rows)
+	return rows
 }
 
 func (e *Engine) recordSitemapPersistenceErrorDispositions(evidence []storage.SitemapURLEvidenceRow, observedAt time.Time) {
@@ -157,7 +161,7 @@ func (e *Engine) finalizeSitemapDispositions(ctx context.Context) error {
 }
 
 func (e *Engine) insertSitemapDispositionRows(ctx context.Context, rows []storage.SitemapDispositionRow) error {
-	if len(rows) == 0 {
+	if len(rows) == 0 || e.store == nil {
 		return nil
 	}
 	if err := e.store.InsertSitemapURLDispositions(ctx, rows); err != nil {

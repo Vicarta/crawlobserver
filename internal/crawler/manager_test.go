@@ -229,6 +229,57 @@ func TestStartCrawlDoesNotStampDeltaQualityLinkMetric(t *testing.T) {
 	}
 }
 
+func TestStartCrawlSchedulesSitemapsOnlyForFreshFullCrawls(t *testing.T) {
+	tests := []struct {
+		name      string
+		request   CrawlRequest
+		wantFetch bool
+		wantQueue bool
+	}{
+		{
+			name:      "full crawl",
+			request:   CrawlRequest{Seeds: []string{"https://example.test/"}, Label: "Full Crawl", FetchSitemaps: boolPtr(true)},
+			wantFetch: true,
+			wantQueue: true,
+		},
+		{
+			name:      "daily delta label",
+			request:   CrawlRequest{Seeds: []string{"https://example.test/"}, Label: "Daily Delta Crawl", FetchSitemaps: boolPtr(true)},
+			wantFetch: true,
+		},
+		{
+			name:      "delta plan",
+			request:   CrawlRequest{Seeds: []string{"https://example.test/"}, DeltaPlan: &config.DeltaPlanConfig{}, FetchSitemaps: boolPtr(true)},
+			wantFetch: true,
+		},
+		{
+			name:      "sitemap only",
+			request:   CrawlRequest{Seeds: []string{"https://example.test/"}, CrawlSitemapOnly: true, FetchSitemaps: boolPtr(false)},
+			wantFetch: true,
+		},
+		{
+			name:    "fetch disabled",
+			request: CrawlRequest{Seeds: []string{"https://example.test/"}, Label: "Full Crawl", FetchSitemaps: boolPtr(false)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := newTestManager(1)
+			manager.sem <- struct{}{}
+			if _, err := manager.StartCrawl(tt.request); err != nil {
+				t.Fatalf("StartCrawl() error = %v", err)
+			}
+			if len(manager.queue) != 1 {
+				t.Fatalf("queued crawls = %d, want 1", len(manager.queue))
+			}
+			engine := manager.queue[0].engine
+			if engine.fetchSitemaps != tt.wantFetch || engine.scheduleSitemaps != tt.wantQueue {
+				t.Fatalf("sitemap modes fetch=%t schedule=%t, want fetch=%t schedule=%t", engine.fetchSitemaps, engine.scheduleSitemaps, tt.wantFetch, tt.wantQueue)
+			}
+		})
+	}
+}
+
 func TestApplyStoreLinkPositionRequestOverride(t *testing.T) {
 	tests := []struct {
 		name     string
