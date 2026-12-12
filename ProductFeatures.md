@@ -884,6 +884,28 @@ Snapshot зберігається до штатної публікації но�
   читає саме immutable baseline generation, не публікує quality pointer, не
   створює PageRank evidence і не запускає Current Snapshot promotion. Preview
   записує лише lifecycle audit events.
+- Для неавторитетного історичного Full адміністратор може явно опублікувати
+  результат v4 через той самий endpoint із `publish_link_metric_only: true` та
+  `confirm`, `reason` і обома expected revisions, що збігаються з поточними
+  finalized evaluation та PageRank evidence. Запит взаємовиключний із preview,
+  використовує pinned Full baseline і наявні thresholds, вимагає terminal inactive
+  unstamped Full, відсутність новішого Full і snapshot, який уже не спирається на
+  цю сесію. HTTP 200 публікує immutable quality verdict і lifecycle audit; trusted
+  результат може стати comparator для майбутніх оцінок, але не змінює Current
+  Snapshot, поточний Full baseline чи активний Delta. Eligibility, evidence,
+  rules або revision drift, disabled Quality Gate, malformed published snapshot
+  binding, відсутній snapshot, інший активний/queued Full у проєкті, новіший Full
+  або eligibility drift після lock повертають HTTP 409
+  `link_metric_publication_conflict` без зміни quality pointer. Некоректний body,
+  відсутнє підтвердження/reason/revision або непридатний тип сесії, а також
+  запит для самого active/non-terminal target на початковій перевірці повертають
+  HTTP 400. Очікувана evaluation/evidence revision, що більше не збігається,
+  є HTTP 409.
+  Scheduler зберігає v4 provenance та pinned baseline для такої сесії, не запускає
+  її snapshot promotion і не перепубліковує quality, доки сесія є джерелом або
+  baseline Current Snapshot, є активний Full crawl або Quality Gate вимкнений;
+  звичайний admin re-evaluate відхиляється, щоб не повертати її до історичного
+  v2 evaluator.
 - Після успішного re-evaluate modal і session badge перечитують authoritative
   quality, immutable history та PageRank evidence через GET; частковий POST
   result не може тимчасово приховати наявні findings. Idempotent response

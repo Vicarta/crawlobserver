@@ -853,6 +853,402 @@ func TestReevaluateQualityPreviewDoesNotPublishOrPromote(t *testing.T) {
 	}
 }
 
+func TestReevaluateQualityPublishesHistoricalLinkMetricWithoutSnapshotPromotion(t *testing.T) {
+	fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+	v2Result, err := fixture.server.evaluateSessionQualityResultWithBaseline(
+		context.Background(), fixture.session,
+		&storage.PageRankEvidence{SessionID: fixture.sessionID, AttemptID: "evidence-publish", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+		"historical-v2-check", qualityEvaluatorRevision, &fixture.baselineSession, fixture.baselineQuality,
+	)
+	if err != nil || v2Result == nil || v2Result.Trusted || !hasFinding(v2Result.Findings, "internal_links_drop") {
+		t.Fatalf("v2 raw-link comparison did not fail the configured threshold: result=%#v err=%v", v2Result, err)
+	}
+	fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+	if fixture.recorder.Code != http.StatusOK {
+		t.Fatalf("publish response = %d %s", fixture.recorder.Code, fixture.recorder.Body.String())
+	}
+	var response storage.QualityReevaluateResponse
+	if err := json.Unmarshal(fixture.recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.PublishLinkMetricOnly || response.Preview || !response.Changed || response.PromotionChanged || response.Promotion != nil ||
+		response.Result == nil || response.Result.EvaluatorRevision != qualityFullLinkedEvaluatorRevision || !response.Result.Trusted ||
+		response.Result.BaselineSessionID != fixture.baselineID || response.Result.BaselineEvaluationRevision != fixture.baselineRevision ||
+		response.Result.Metrics["linked_html_destinations"] != float64(70) || hasFinding(response.Result.Findings, "internal_links_drop") {
+		t.Fatalf("published historical result = %#v", response)
+	}
+	publishedRevision := response.Result.EvaluationRevision
+	if len(*fixture.casExpected) != 1 || (*fixture.casExpected)[0] != "stored-v2" {
+		t.Fatalf("publication did not use the preview's expected current revision: %#v", *fixture.casExpected)
+	}
+	if got := fixture.current[fixture.sessionID]; got == nil || got.EvaluationRevision != response.Result.EvaluationRevision {
+		t.Fatalf("quality pointer was not updated: %#v", got)
+	}
+	if len(*fixture.publishes) != 1 || (*fixture.publishes)[0] != fixture.sessionID || len(*fixture.promotions) != 0 ||
+		len(*fixture.actions) != 2 || (*fixture.actions)[0].Action != "quality_link_metric_publish" ||
+		(*fixture.actions)[0].Status != "started" || (*fixture.actions)[1].Status != "applied" {
+		t.Fatalf("publication audit or snapshot state = actions:%#v publishes:%#v promotions:%#v", *fixture.actions, *fixture.publishes, *fixture.promotions)
+	}
+	if fixture.snapshot.ContentWatermarkSessionID != fixture.deltaID || fixture.snapshot.SourceSessionID != fixture.baselineID {
+		t.Fatalf("current snapshot changed: %#v", fixture.snapshot)
+	}
+	qualityRead := httptest.NewRecorder()
+	qualityRequest := httptest.NewRequest(http.MethodGet, "/api/sessions/"+fixture.sessionID+"/quality", nil)
+	qualityRequest.SetPathValue("id", fixture.sessionID)
+	fixture.server.handleSessionQuality(qualityRead, qualityRequest)
+	var readResult storage.CrawlQualityResult
+	if qualityRead.Code != http.StatusOK || json.Unmarshal(qualityRead.Body.Bytes(), &readResult) != nil ||
+		readResult.EvaluationRevision != publishedRevision || !readResult.Trusted || readResult.Stale {
+		t.Fatalf("published quality GET is not trusted/non-stale: status=%d result=%#v body=%s", qualityRead.Code, readResult, qualityRead.Body.String())
+	}
+
+	store := fixture.server.store.(qualitySnapshotServerStore)
+	store.mockStore.sessions = []storage.CrawlSession{fixture.session}
+	restarted := &Server{store: store, manager: newMockManager(), keyStore: fixture.server.keyStore}
+	restarted.evaluateMissingQuality(context.Background(), 20)
+	if current := fixture.current[fixture.sessionID]; current == nil || current.EvaluationRevision != publishedRevision || !current.Trusted || current.Stale {
+		t.Fatalf("scheduler replay changed the published v4 revision: want=%s current=%#v", publishedRevision, current)
+	}
+	if len(*fixture.casExpected) != 2 || (*fixture.casExpected)[1] != publishedRevision {
+		t.Fatalf("scheduler replay did not CAS the published v4 revision: %#v", *fixture.casExpected)
+	}
+	if len(*fixture.publishes) != 1 || len(*fixture.promotions) != 0 || *fixture.snapshotInitCalls != 0 || *fixture.snapshotDeltaCalls != 0 || *fixture.legacySnapshotReads != 0 {
+		t.Fatalf("scheduler replay wrote snapshot/delta state or republished: publishes=%#v promotions=%#v init=%d delta=%d migrating_reads=%d",
+			*fixture.publishes, *fixture.promotions, *fixture.snapshotInitCalls, *fixture.snapshotDeltaCalls, *fixture.legacySnapshotReads)
+	}
+	store.currentSnapshotGateMock.snapshot.SourceSessionID = fixture.sessionID
+	store.currentSnapshotGateMock.snapshot.QualityBaselineSessionID = fixture.sessionID
+	store.qualityGateMock.evidence.AttemptID = "evidence-changed-after-snapshot-binding"
+	restarted.store = store
+	restarted.evaluateMissingQuality(context.Background(), 20)
+	if current := fixture.current[fixture.sessionID]; current == nil || current.EvaluationRevision != publishedRevision || len(*fixture.publishes) != 1 ||
+		*fixture.snapshotInitCalls != 0 || *fixture.snapshotDeltaCalls != 0 {
+		t.Fatalf("protected snapshot replay changed quality or snapshot state: current=%#v publishes=%#v init=%d delta=%d",
+			current, *fixture.publishes, *fixture.snapshotInitCalls, *fixture.snapshotDeltaCalls)
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsAuthorityAndNewerFull(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		authoritative bool
+		newerFull     bool
+	}{
+		{name: "current snapshot binding", authoritative: true},
+		{name: "newer Full exists", newerFull: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newHistoricalLinkMetricPublishFixture(t, tc.authoritative, tc.newerFull, false)
+			fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+			if fixture.recorder.Code != http.StatusConflict || !strings.Contains(fixture.recorder.Body.String(), "link_metric_publication_conflict") || len(*fixture.publishes) != 0 || len(*fixture.promotions) != 0 ||
+				len(*fixture.actions) != 2 || (*fixture.actions)[1].Status != "conflict" {
+				t.Fatalf("unsafe publication was not rejected: status=%d publishes=%#v promotions=%#v actions=%#v body=%s",
+					fixture.recorder.Code, *fixture.publishes, *fixture.promotions, *fixture.actions, fixture.recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsMissingPublishedSnapshot(t *testing.T) {
+	fixture := newHistoricalLinkMetricPublishFixture(t, false, false, true)
+	fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+	if fixture.recorder.Code != http.StatusConflict || !strings.Contains(fixture.recorder.Body.String(), "link_metric_publication_conflict") ||
+		len(*fixture.publishes) != 0 || *fixture.legacySnapshotReads != 0 {
+		t.Fatalf("missing snapshot did not fail closed without migration: status=%d body=%s publishes=%#v migrating_reads=%d",
+			fixture.recorder.Code, fixture.recorder.Body.String(), *fixture.publishes, *fixture.legacySnapshotReads)
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsMalformedSnapshotBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{{name: "blank baseline", value: ""}, {name: "mismatched baseline", value: uuid.NewString()}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+			store := fixture.server.store.(qualitySnapshotServerStore)
+			store.currentSnapshotGateMock.snapshot.QualityBaselineSessionID = tc.value
+			fixture.server.store = store
+			fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+			if fixture.recorder.Code != http.StatusConflict || !strings.Contains(fixture.recorder.Body.String(), "link_metric_publication_conflict") || len(*fixture.publishes) != 0 {
+				t.Fatalf("malformed published snapshot binding was not a fixed conflict: status=%d body=%s publishes=%#v", fixture.recorder.Code, fixture.recorder.Body.String(), *fixture.publishes)
+			}
+		})
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsHiddenActiveFullAndDisabledGateReplay(t *testing.T) {
+	fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+	store := fixture.server.store.(qualitySnapshotServerStore)
+	manager := fixture.server.manager.(*mockManager)
+	activeID := uuid.NewString()
+	projectID := *fixture.session.ProjectID
+	active := storage.CrawlSession{ID: activeID, ProjectID: &projectID, Status: "running", Label: "Full Crawl"}
+	store.mockStore.getSessionByID[activeID] = &active
+	store.qualityGateMock.linkedDestinationsErrors = map[string]error{fixture.sessionID: errors.New("candidate metrics should not be read")}
+	manager.running[activeID] = true
+	fixture.server.store = store
+	fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+	if fixture.recorder.Code != http.StatusConflict || len(*fixture.publishes) != 0 || len(*fixture.actions) != 2 || (*fixture.actions)[1].Status != "conflict" {
+		t.Fatalf("hidden active Full did not fail closed before metric evaluation: status=%d body=%s publishes=%#v actions=%#v", fixture.recorder.Code, fixture.recorder.Body.String(), *fixture.publishes, *fixture.actions)
+	}
+
+	fixture = newHistoricalLinkMetricPublishFixture(t, false, false, false)
+	settings, err := fixture.server.keyStore.GetProjectQualitySettings(*fixture.session.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Enabled = false
+	if _, err := fixture.server.keyStore.SaveProjectQualitySettings(*settings); err != nil {
+		t.Fatal(err)
+	}
+	fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+	if fixture.recorder.Code != http.StatusConflict || len(*fixture.publishes) != 0 || fixture.current[fixture.sessionID].EvaluationRevision != "stored-v2" {
+		t.Fatalf("disabled quality gate allowed explicit publication: status=%d current=%#v publishes=%#v", fixture.recorder.Code, fixture.current[fixture.sessionID], *fixture.publishes)
+	}
+	current := fixture.current[fixture.sessionID]
+	current.Source = qualityLinkMetricPublicationSource
+	current.EvaluatorRevision = qualityFullLinkedEvaluatorRevision
+	current.Trusted = true
+	current.Status = "trusted"
+	evidence := &storage.PageRankEvidence{SessionID: fixture.sessionID, AttemptID: "evidence-publish", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion}
+	result, changed, promotionChanged, promotion, err := fixture.server.evaluateAndPublishSessionQuality(context.Background(), fixture.session, evidence, "scheduler", current.EvaluationRevision, "scheduler replay")
+	if err != nil || changed || promotionChanged || promotion != nil || result == nil || result.EvaluationRevision != current.EvaluationRevision || len(*fixture.publishes) != 0 || len(*fixture.promotions) != 0 {
+		t.Fatalf("disabled quality gate replay changed explicit quality: result=%#v changed=%v promotion=%#v publishes=%#v err=%v", result, changed, promotion, *fixture.publishes, err)
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsMissingCandidateRevisions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*historicalLinkMetricPublishFixture)
+	}{
+		{name: "current quality pointer", set: func(f *historicalLinkMetricPublishFixture) { f.current[f.sessionID] = nil }},
+		{name: "pinned baseline evaluation", set: func(f *historicalLinkMetricPublishFixture) {
+			store := f.server.store.(qualitySnapshotServerStore)
+			delete(store.qualityGateMock.evaluations[f.baselineID], f.baselineRevision)
+			f.server.store = store
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+			tc.set(&fixture)
+			fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+			if fixture.recorder.Code != http.StatusConflict || !strings.Contains(fixture.recorder.Body.String(), "link_metric_publication_conflict") ||
+				len(*fixture.publishes) != 0 || *fixture.legacyImports != 0 || *fixture.adoptCalls != 0 {
+				t.Fatalf("missing current/baseline revision was not fail-closed: status=%d body=%s publishes=%#v imports=%d adopts=%d",
+					fixture.recorder.Code, fixture.recorder.Body.String(), *fixture.publishes, *fixture.legacyImports, *fixture.adoptCalls)
+			}
+		})
+	}
+}
+
+func TestReevaluateQualityLinkMetricPublicationRejectsCASAndEvidenceDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "evaluation CAS", err: &storage.QualityEvaluationConflictError{SessionID: "candidate", ExpectedRevision: "stored-v2", CurrentRevision: "raced"}},
+		{name: "PageRank evidence", err: &storage.QualityPageRankEvidenceConflictError{SessionID: "candidate", ExpectedEvidence: "evidence-publish", CurrentEvidence: "newer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+			store := fixture.server.store.(qualitySnapshotServerStore)
+			store.qualityGateMock.publishEvidenceConflict = tc.err
+			fixture.server.store = store
+			fixture.reEvaluate(t, `{"confirm":true,"publish_link_metric_only":true,"reason":"accept historical Full metric","expected_evaluation_revision":"stored-v2","expected_pagerank_evidence_revision":"evidence-publish"}`)
+			if fixture.recorder.Code != http.StatusConflict || !strings.Contains(fixture.recorder.Body.String(), "link_metric_publication_conflict") ||
+				fixture.current[fixture.sessionID].EvaluationRevision != "stored-v2" || len(*fixture.publishes) != 0 ||
+				len(*fixture.casExpected) != 1 || (*fixture.casExpected)[0] != "stored-v2" || *fixture.legacyImports != 0 || *fixture.adoptCalls != 0 {
+				t.Fatalf("drift did not preserve the current pointer: status=%d current=%#v publishes=%#v cas=%#v imports=%d adopts=%d body=%s",
+					fixture.recorder.Code, fixture.current[fixture.sessionID], *fixture.publishes, *fixture.casExpected, *fixture.legacyImports, *fixture.adoptCalls, fixture.recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestReevaluateQualityDoesNotRevertPublishedLinkMetricOnlyEvaluation(t *testing.T) {
+	fixture := newHistoricalLinkMetricPublishFixture(t, false, false, false)
+	current := fixture.current[fixture.sessionID]
+	current.Source = qualityLinkMetricPublicationSource
+	current.EvaluatorRevision = qualityFullLinkedEvaluatorRevision
+	fixture.reEvaluate(t, `{"confirm":true,"reason":"ordinary retry","expected_evaluation_revision":"stored-v2"}`)
+	if fixture.recorder.Code != http.StatusConflict || len(*fixture.publishes) != 0 || len(*fixture.promotions) != 0 ||
+		len(*fixture.actions) != 1 || (*fixture.actions)[0].Status != "rejected" {
+		t.Fatalf("ordinary re-evaluation did not preserve explicit v4 publication: status=%d publishes=%#v actions=%#v body=%s",
+			fixture.recorder.Code, *fixture.publishes, *fixture.actions, fixture.recorder.Body.String())
+	}
+
+	server := fixture.server
+	session := fixture.session
+	evidence := &storage.PageRankEvidence{SessionID: fixture.sessionID, AttemptID: "evidence-publish", State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion}
+	result, _, promotionChanged, promotion, err := server.evaluateAndPublishSessionQuality(
+		context.Background(), session, evidence, "scheduler", current.EvaluationRevision, "scheduler reconciliation",
+	)
+	if err != nil || result == nil || result.EvaluatorRevision != qualityFullLinkedEvaluatorRevision || promotionChanged || promotion != nil || len(*fixture.promotions) != 0 {
+		t.Fatalf("scheduler did not retain pinned v4 without snapshot promotion: result=%#v promotion=%#v promotions=%#v err=%v", result, promotion, *fixture.promotions, err)
+	}
+}
+
+func TestMetadataOnlyLinkMetricRevisionIdentityPreservesLegacyFormula(t *testing.T) {
+	projectID := "project-link-metric-identity"
+	settings := apikeys.DefaultProjectQualitySettings(projectID)
+	session := storage.CrawlSession{ID: uuid.NewString(), ProjectID: &projectID}
+	base := storage.CrawlQualityResult{
+		SessionID: session.ID, ProjectID: projectID, EvaluatorRevision: qualityFullLinkedEvaluatorRevision,
+		PageRankEvidenceRevision: "evidence", BaselineEvaluationRevision: "baseline",
+	}
+	legacy, err := finalizeQualityRevision(session, settings, nil, &base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := uuid.NewSHA1(uuid.NameSpaceOID, []byte(strings.Join([]string{
+		qualityFullLinkedEvaluatorRevision, session.ID, "evidence", legacy.RulesRevision, "baseline",
+	}, "\x00"))).String()
+	if legacy.EvaluationRevision != wantLegacy {
+		t.Fatalf("legacy evaluator revision formula changed: got=%s want=%s", legacy.EvaluationRevision, wantLegacy)
+	}
+	metadataOnly := base
+	metadataOnly.Source = qualityLinkMetricPublicationSource
+	published, err := finalizeQualityRevision(session, settings, nil, &metadataOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if published.EvaluationRevision == legacy.EvaluationRevision {
+		t.Fatalf("metadata-only v4 revision collided with the legacy revision %s", legacy.EvaluationRevision)
+	}
+}
+
+type historicalLinkMetricPublishFixture struct {
+	server              *Server
+	recorder            *httptest.ResponseRecorder
+	session             storage.CrawlSession
+	sessionID           string
+	baselineID          string
+	baselineSession     storage.CrawlSession
+	baselineQuality     *storage.CrawlQualityResult
+	baselineRevision    string
+	deltaID             string
+	snapshot            *storage.ProjectCurrentSnapshot
+	current             map[string]*storage.CrawlQualityResult
+	actions             *[]storage.CrawlQualityActionEvent
+	publishes           *[]string
+	promotions          *[]storage.CrawlQualityPromotionEvent
+	casExpected         *[]string
+	legacyImports       *int
+	adoptCalls          *int
+	snapshotInitCalls   *int
+	snapshotDeltaCalls  *int
+	legacySnapshotReads *int
+}
+
+func newHistoricalLinkMetricPublishFixture(t *testing.T, authoritative, newerFull, missingSnapshot bool) historicalLinkMetricPublishFixture {
+	t.Helper()
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = keyStore.Close() })
+	project, err := keyStore.CreateProject("historical-link-metric")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := keyStore.GetProjectQualitySettings(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.InternalLinksDropPercent = 25
+	settings.InternalLinksMinDelta = 10
+	if _, err := keyStore.SaveProjectQualitySettings(*settings); err != nil {
+		t.Fatal(err)
+	}
+	projectID := project.ID
+	now := time.Now().UTC()
+	sessionID, baselineID, deltaID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	newerID := uuid.NewString()
+	baselineRevision := "baseline-eval-publish"
+	evidenceID := "evidence-publish"
+	session := storage.CrawlSession{ID: sessionID, StartedAt: now.Add(-2 * time.Hour), ProjectID: &projectID, Status: "completed", Label: "Full Crawl", PagesCrawled: 100}
+	baselineSession := storage.CrawlSession{ID: baselineID, StartedAt: now.Add(-3 * time.Hour), ProjectID: &projectID, Status: "completed", Label: "Full Crawl"}
+	deltaSession := storage.CrawlSession{ID: deltaID, StartedAt: now.Add(-time.Hour), ProjectID: &projectID, Status: "completed", Label: "Daily Delta Crawl"}
+	sessions := []storage.CrawlSession{session, baselineSession, deltaSession}
+	if newerFull {
+		sessions = append(sessions, storage.CrawlSession{ID: newerID, StartedAt: now.Add(-time.Hour), ProjectID: &projectID, Status: "completed", Label: "Full Crawl"})
+	}
+	baselineQuality := &storage.CrawlQualityResult{
+		SessionID: baselineID, ProjectID: projectID, EvaluationRevision: baselineRevision,
+		EvaluatorRevision: qualityEvaluatorRevision, PageRankEvidenceRevision: "baseline-evidence",
+		PageRankPredicateVersion: storage.PageRankEligiblePredicateVersion, IsFullCrawl: true, Trusted: true, Status: "trusted",
+	}
+	currentQuality := &storage.CrawlQualityResult{
+		SessionID: sessionID, ProjectID: projectID, EvaluationRevision: "stored-v2",
+		EvaluatorRevision: qualityEvaluatorRevision, PageRankEvidenceRevision: evidenceID,
+		PageRankPredicateVersion: storage.PageRankEligiblePredicateVersion, BaselineSessionID: baselineID,
+		BaselineEvaluationRevision: baselineRevision, IsFullCrawl: true, Trusted: false, Status: "untrusted",
+	}
+	current := map[string]*storage.CrawlQualityResult{sessionID: currentQuality}
+	actions := []storage.CrawlQualityActionEvent{}
+	publishes := []string{}
+	promotions := []storage.CrawlQualityPromotionEvent{}
+	casExpected := []string{}
+	legacyImports, adoptCalls := 0, 0
+	snapshotInitCalls, snapshotDeltaCalls, legacySnapshotReads := 0, 0, 0
+	snapshot := &storage.ProjectCurrentSnapshot{
+		ProjectID: projectID, SnapshotRevision: 4, SourceSessionID: baselineID,
+		SourceStartedAt: baselineSession.StartedAt, ContentWatermarkSessionID: deltaID, ContentWatermarkStartedAt: deltaSession.StartedAt,
+		CurrentSessionID: uuid.NewString(), BaselineSessionID: baselineID,
+		QualityBaselineSessionID: baselineID, QualityEvaluationRevision: uuid.NewString(),
+		BaselineQualityEvaluationRevision: uuid.NewString(), PageRankEvidenceRevision: uuid.NewString(),
+		QualityEvaluatorRevision: qualityEvaluatorRevision, QualityRulesRevision: uuid.NewString(), QualityPromotionStatus: "applied",
+		LastDeltaSessionID: deltaID,
+	}
+	if authoritative {
+		snapshot.SourceSessionID = sessionID
+		snapshot.QualityBaselineSessionID = sessionID
+	}
+	quality := qualityGateMock{
+		currents: current, actions: &actions, publishes: &publishes, promotions: &promotions,
+		publishCASExpected: &casExpected, legacyImportCalls: &legacyImports, adoptCalls: &adoptCalls,
+		metricsBySession: map[string]*storage.CrawlQualityMetrics{
+			sessionID: {HTMLPages: 100, InternalLinks: 100}, baselineID: {HTMLPages: 100, InternalLinks: 1000},
+		},
+		linkedDestinations: map[string]uint64{sessionID: 70, baselineID: 70},
+		evidence:           &storage.PageRankEvidence{SessionID: sessionID, AttemptID: evidenceID, State: storage.PageRankEvidenceFinalized, PredicateVersion: storage.PageRankEligiblePredicateVersion},
+		evaluations:        map[string]map[string]*storage.CrawlQualityResult{baselineID: {baselineRevision: baselineQuality}},
+	}
+	store := qualitySnapshotServerStore{
+		mockStore: &mockStore{
+			getSessionByID: map[string]*storage.CrawlSession{sessionID: &session, baselineID: &baselineSession},
+			sessions:       sessions,
+		},
+		qualityGateMock: quality,
+		currentSnapshotGateMock: currentSnapshotGateMock{
+			snapshot: snapshot, supersededSessions: map[string]bool{sessionID: true}, initCalls: &snapshotInitCalls,
+			deltaCalls: &snapshotDeltaCalls, legacySnapshotReads: &legacySnapshotReads,
+		},
+	}
+	if missingSnapshot {
+		store.currentSnapshotGateMock.snapshot = nil
+		snapshot = nil
+	}
+	recorder := httptest.NewRecorder()
+	return historicalLinkMetricPublishFixture{
+		server: &Server{store: store, manager: newMockManager(), keyStore: keyStore}, recorder: recorder,
+		session: session, sessionID: sessionID, baselineID: baselineID, baselineSession: baselineSession, baselineQuality: baselineQuality,
+		baselineRevision: baselineRevision, deltaID: deltaID, snapshot: snapshot, current: current,
+		actions: &actions, publishes: &publishes, promotions: &promotions, casExpected: &casExpected,
+		legacyImports: &legacyImports, adoptCalls: &adoptCalls, snapshotInitCalls: &snapshotInitCalls,
+		snapshotDeltaCalls: &snapshotDeltaCalls, legacySnapshotReads: &legacySnapshotReads,
+	}
+}
+
+func (f *historicalLinkMetricPublishFixture) reEvaluate(t *testing.T, body string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+f.sessionID+"/quality/re-evaluate", strings.NewReader(body))
+	req.SetPathValue("id", f.sessionID)
+	f.server.handleReevaluateSessionQuality(f.recorder, req)
+}
+
 func TestReevaluateQualityPreviewFailsClosedWhenLinkMetricIsUnavailable(t *testing.T) {
 	keyStore, err := apikeys.NewStore(":memory:")
 	if err != nil {
@@ -1876,6 +2272,7 @@ func hasFinding(findings []storage.CrawlQualityFinding, findingType string) bool
 type qualityGateMock struct {
 	matched                  int
 	metrics                  *storage.CrawlQualityMetrics
+	metricsBySession         map[string]*storage.CrawlQualityMetrics
 	linkedDestinations       map[string]uint64
 	linkedDestinationsErr    error
 	linkedDestinationsErrors map[string]error
@@ -1893,6 +2290,8 @@ type qualityGateMock struct {
 	adoptCalls               *int
 	publishes                *[]string
 	promotions               *[]storage.CrawlQualityPromotionEvent
+	publishCASExpected       *[]string
+	publishEvidenceConflict  error
 	promotionErr             error
 	trustedBaseline          *storage.CrawlSession
 	trustedBaselines         map[string]*storage.CrawlSession
@@ -1914,6 +2313,29 @@ func (m qualityGateMock) PublishCrawlQualityEvaluation(_ context.Context, result
 		*m.publishes = append(*m.publishes, result.SessionID)
 	}
 	return true, &copyResult, nil
+}
+
+func (m qualityGateMock) PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx context.Context, result storage.CrawlQualityResult, expectedCurrentRevision string) (bool, *storage.CrawlQualityResult, error) {
+	if m.publishCASExpected != nil {
+		*m.publishCASExpected = append(*m.publishCASExpected, expectedCurrentRevision)
+	}
+	if m.publishEvidenceConflict != nil {
+		return false, nil, m.publishEvidenceConflict
+	}
+	current := m.currentForSession(result.SessionID)
+	if current == nil || current.EvaluationRevision != expectedCurrentRevision {
+		actual := ""
+		if current != nil {
+			actual = current.EvaluationRevision
+		}
+		return false, nil, &storage.QualityEvaluationConflictError{SessionID: result.SessionID, ExpectedRevision: expectedCurrentRevision, CurrentRevision: actual}
+	}
+	if current.PageRankEvidenceRevision != result.PageRankEvidenceRevision {
+		return false, nil, &storage.QualityPageRankEvidenceConflictError{
+			SessionID: result.SessionID, ExpectedEvidence: result.PageRankEvidenceRevision, CurrentEvidence: current.PageRankEvidenceRevision,
+		}
+	}
+	return m.PublishCrawlQualityEvaluation(ctx, result, expectedCurrentRevision)
 }
 
 func (m qualityGateMock) EnsureLegacyQualityImported(_ context.Context, sessionID string) (*storage.CrawlQualityResult, error) {
@@ -1991,6 +2413,7 @@ type qualityServerStore struct {
 type currentSnapshotGateMock struct {
 	snapshot            *storage.ProjectCurrentSnapshot
 	snapshotErr         error
+	legacySnapshotReads *int
 	snapshotRevisions   map[uint64]*storage.ProjectCurrentSnapshot
 	quality             *storage.CrawlQualityResult
 	evidence            *storage.PageRankEvidence
@@ -2009,6 +2432,19 @@ type currentSnapshotGateMock struct {
 }
 
 func (m currentSnapshotGateMock) GetProjectCurrentSnapshot(context.Context, string) (*storage.ProjectCurrentSnapshot, error) {
+	if m.legacySnapshotReads != nil {
+		*m.legacySnapshotReads++
+	}
+	if m.snapshotErr != nil {
+		return nil, m.snapshotErr
+	}
+	if m.snapshot == nil {
+		return nil, sql.ErrNoRows
+	}
+	return m.snapshot, nil
+}
+
+func (m currentSnapshotGateMock) GetPublishedProjectCurrentSnapshot(context.Context, string) (*storage.ProjectCurrentSnapshot, error) {
 	if m.snapshotErr != nil {
 		return nil, m.snapshotErr
 	}
@@ -2103,7 +2539,14 @@ type qualitySnapshotServerStore struct {
 	currentSnapshotGateMock
 }
 
-func (m qualityGateMock) CrawlQualityMetrics(context.Context, string, int) (*storage.CrawlQualityMetrics, error) {
+func (m qualityGateMock) CrawlQualityMetrics(_ context.Context, sessionID string, _ int) (*storage.CrawlQualityMetrics, error) {
+	if metrics := m.metricsBySession[sessionID]; metrics != nil {
+		copyMetrics := *metrics
+		if copyMetrics.FinalPages == 0 {
+			copyMetrics.FinalPages = copyMetrics.HTMLPages
+		}
+		return &copyMetrics, nil
+	}
 	if m.metrics == nil {
 		return nil, nil
 	}

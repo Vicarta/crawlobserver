@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	defaultQualityEvaluatorRevision = "quality-evaluator-v1"
-	defaultQualityRulesRevision     = "quality-rules-v1"
-	legacyQualityImportSource       = "legacy_import"
+	defaultQualityEvaluatorRevision  = "quality-evaluator-v1"
+	defaultQualityRulesRevision      = "quality-rules-v1"
+	legacyQualityImportSource        = "legacy_import"
+	QualitySourceAdminLinkMetricOnly = "admin_link_metric_only"
 )
 
 var (
@@ -37,6 +38,16 @@ type QualityEvaluationConflictError struct {
 
 func (e *QualityEvaluationConflictError) Error() string {
 	return fmt.Sprintf("quality evaluation revision conflict for session %s: expected %s, current %s", e.SessionID, e.ExpectedRevision, e.CurrentRevision)
+}
+
+type QualityPageRankEvidenceConflictError struct {
+	SessionID        string
+	ExpectedEvidence string
+	CurrentEvidence  string
+}
+
+func (e *QualityPageRankEvidenceConflictError) Error() string {
+	return fmt.Sprintf("quality PageRank evidence conflict for session %s: expected %s, current %s", e.SessionID, e.ExpectedEvidence, e.CurrentEvidence)
 }
 
 func qualityEvaluationLock(sessionID string) *sync.Mutex {
@@ -111,6 +122,36 @@ func (s *Store) PublishCrawlQualityEvaluation(ctx context.Context, result CrawlQ
 		return false, nil, &QualityEvaluationConflictError{SessionID: result.SessionID, ExpectedRevision: result.EvaluationRevision, CurrentRevision: published.EvaluationRevision}
 	}
 	return true, existing, nil
+}
+
+// PublishCrawlQualityEvaluationWithLatestPageRankEvidence serializes a quality
+// pointer publication with PageRank evidence changes for the same session.
+func (s *Store) PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx context.Context, result CrawlQualityResult, expectedCurrentRevision string) (bool, *CrawlQualityResult, error) {
+	if !isValidUUID(result.SessionID) {
+		return false, nil, fmt.Errorf("invalid quality session ID: %s", result.SessionID)
+	}
+	lock := pageRankAttemptLock(result.SessionID)
+	if err := lock.LockContext(ctx); err != nil {
+		return false, nil, err
+	}
+	defer lock.Unlock()
+
+	evidence, err := s.LatestPageRankEvidence(ctx, result.SessionID)
+	if err != nil && !errors.Is(err, ErrNoFinalizedPageRankEvidence) && !errors.Is(err, sql.ErrNoRows) {
+		return false, nil, fmt.Errorf("reading latest PageRank evidence before quality publication: %w", err)
+	}
+	if err != nil || evidence == nil || evidence.State != PageRankEvidenceFinalized ||
+		evidence.AttemptID != result.PageRankEvidenceRevision || evidence.PredicateVersion != PageRankEligiblePredicateVersion ||
+		result.PageRankEvidenceStatus != PageRankEvidenceFinalized || result.PageRankPredicateVersion != PageRankEligiblePredicateVersion {
+		currentRevision := ""
+		if evidence != nil {
+			currentRevision = evidence.AttemptID
+		}
+		return false, nil, &QualityPageRankEvidenceConflictError{
+			SessionID: result.SessionID, ExpectedEvidence: result.PageRankEvidenceRevision, CurrentEvidence: currentRevision,
+		}
+	}
+	return s.PublishCrawlQualityEvaluation(ctx, result, expectedCurrentRevision)
 }
 
 func normalizeQualityEvaluation(result CrawlQualityResult) CrawlQualityResult {

@@ -689,6 +689,100 @@ func TestLatestTrustedFullCrawlSessionUsesStrictHistoricalOrder(t *testing.T) {
 	}
 }
 
+func TestHistoricalFullLinkMetricPublicationRequiresMatchingPageRankEvidence(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	projectID := "quality-link-metric-" + uuid.NewString()
+	baselineID, candidateID := uuid.NewString(), uuid.NewString()
+	sessionIDs := []string{baselineID, candidateID}
+	cleanup := func() {
+		for _, sessionID := range sessionIDs {
+			cleanupQualitySession(t, s, sessionID)
+			if err := s.conn.Exec(ctx, "ALTER TABLE crawlobserver.pagerank_evidence DELETE WHERE session_id = ? SETTINGS mutations_sync = 1", sessionID); err != nil {
+				t.Logf("cleanup PageRank evidence for %s: %v", sessionID, err)
+			}
+			if err := s.conn.Exec(ctx, "ALTER TABLE crawlobserver.crawl_sessions DELETE WHERE id = ? SETTINGS mutations_sync = 1", sessionID); err != nil {
+				t.Logf("cleanup historical session %s: %v", sessionID, err)
+			}
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	for _, session := range []CrawlSession{
+		{ID: baselineID, StartedAt: startedAt, FinishedAt: startedAt.Add(time.Minute), Status: "completed", ProjectID: &projectID, Label: "Full Crawl"},
+		{ID: candidateID, StartedAt: startedAt.Add(time.Hour), FinishedAt: startedAt.Add(time.Hour + time.Minute), Status: "completed", ProjectID: &projectID, Label: "Full Crawl"},
+	} {
+		session := session
+		if err := s.InsertSession(ctx, &session); err != nil {
+			t.Fatalf("insert Full session %s: %v", session.ID, err)
+		}
+	}
+
+	baseline := CrawlQualityResult{
+		SessionID: baselineID, ProjectID: projectID, EvaluationRevision: uuid.NewString(),
+		EvaluatorRevision: "quality-evaluator-v2", IsFullCrawl: true, Trusted: true, Status: "trusted", Score: 100,
+	}
+	if changed, _, err := s.PublishCrawlQualityEvaluation(ctx, baseline, ""); err != nil || !changed {
+		t.Fatalf("publish older trusted Full changed=%t err=%v", changed, err)
+	}
+	candidateV2 := CrawlQualityResult{
+		SessionID: candidateID, ProjectID: projectID, EvaluationRevision: uuid.NewString(),
+		EvaluatorRevision: "quality-evaluator-v2", IsFullCrawl: true, Trusted: false, Status: "untrusted", Score: 65,
+	}
+	if changed, _, err := s.PublishCrawlQualityEvaluation(ctx, candidateV2, ""); err != nil || !changed {
+		t.Fatalf("publish historical v2 candidate changed=%t err=%v", changed, err)
+	}
+	selected, err := s.LatestTrustedFullCrawlSession(ctx, projectID, candidateID)
+	if err != nil || selected.ID != baselineID {
+		t.Fatalf("untrusted historical candidate changed comparator: selected=%#v err=%v", selected, err)
+	}
+
+	evidenceID := uuid.NewString()
+	if err := s.appendPageRankEvidence(ctx, &PageRankEvidence{
+		SessionID: candidateID, AttemptID: evidenceID, State: PageRankEvidenceFinalized,
+		Source: PageRankEvidenceComputed, AlgorithmVersion: PageRankAlgorithmVersion,
+		PredicateVersion: PageRankEligiblePredicateVersion, OccurredAt: startedAt.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("append finalized PageRank evidence: %v", err)
+	}
+	v4 := candidateV2
+	v4.EvaluationRevision = uuid.NewString()
+	v4.Source = QualitySourceAdminLinkMetricOnly
+	v4.EvaluatorRevision = "quality-evaluator-v4"
+	v4.RulesRevision = uuid.NewString()
+	v4.PageRankEvidenceRevision = uuid.NewString()
+	v4.PageRankEvidenceStatus = PageRankEvidenceFinalized
+	v4.PageRankPredicateVersion = PageRankEligiblePredicateVersion
+	v4.Trusted = true
+	v4.Status = "trusted"
+	v4.Score = 100
+	changed, _, err := s.PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx, v4, candidateV2.EvaluationRevision)
+	var evidenceConflict *QualityPageRankEvidenceConflictError
+	if changed || !errors.As(err, &evidenceConflict) {
+		t.Fatalf("mismatched PageRank revision changed=%t err=%v", changed, err)
+	}
+	current, err := s.GetPublishedCrawlQualityResult(ctx, candidateID)
+	if err != nil || current.EvaluationRevision != candidateV2.EvaluationRevision || current.Trusted {
+		t.Fatalf("evidence conflict changed the quality pointer: current=%#v err=%v", current, err)
+	}
+	selected, err = s.LatestTrustedFullCrawlSession(ctx, projectID, candidateID)
+	if err != nil || selected.ID != baselineID {
+		t.Fatalf("evidence conflict changed selected comparator: selected=%#v err=%v", selected, err)
+	}
+
+	v4.PageRankEvidenceRevision = evidenceID
+	changed, current, err = s.PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx, v4, candidateV2.EvaluationRevision)
+	if err != nil || !changed || current == nil || current.EvaluationRevision != v4.EvaluationRevision || !current.Trusted || current.Source != QualitySourceAdminLinkMetricOnly {
+		t.Fatalf("matching v4 publication changed=%t current=%#v err=%v", changed, current, err)
+	}
+	selected, err = s.LatestTrustedFullCrawlSession(ctx, projectID, "")
+	if err != nil || selected.ID != candidateID {
+		t.Fatalf("published historical Full was not selected: selected=%#v err=%v", selected, err)
+	}
+}
+
 func TestLatestTrustedFullCrawlSessionLegacyFallbackRespectsHistoricalCutoff(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

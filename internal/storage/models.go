@@ -339,6 +339,7 @@ type CrawlQualityActionEvent struct {
 type QualityReevaluateRequest struct {
 	Confirm                          bool   `json:"confirm"`
 	Preview                          bool   `json:"preview,omitempty"`
+	PublishLinkMetricOnly            bool   `json:"publish_link_metric_only,omitempty"`
 	Reason                           string `json:"reason"`
 	ExpectedEvaluationRevision       string `json:"expected_evaluation_revision,omitempty"`
 	ExpectedPageRankEvidenceRevision string `json:"expected_pagerank_evidence_revision,omitempty"`
@@ -346,12 +347,13 @@ type QualityReevaluateRequest struct {
 
 // QualityReevaluateResponse is returned by the idempotent repair endpoint.
 type QualityReevaluateResponse struct {
-	Preview          bool                        `json:"preview,omitempty"`
-	Changed          bool                        `json:"changed"`
-	PromotionChanged bool                        `json:"promotion_changed"`
-	Result           *CrawlQualityResult         `json:"result,omitempty"`
-	Evidence         *PageRankEvidence           `json:"evidence,omitempty"`
-	Promotion        *CrawlQualityPromotionEvent `json:"promotion,omitempty"`
+	Preview               bool                        `json:"preview,omitempty"`
+	PublishLinkMetricOnly bool                        `json:"publish_link_metric_only,omitempty"`
+	Changed               bool                        `json:"changed"`
+	PromotionChanged      bool                        `json:"promotion_changed"`
+	Result                *CrawlQualityResult         `json:"result,omitempty"`
+	Evidence              *PageRankEvidence           `json:"evidence,omitempty"`
+	Promotion             *CrawlQualityPromotionEvent `json:"promotion,omitempty"`
 }
 
 // ProjectCurrentSnapshot describes the materialized full-site current state for a project.

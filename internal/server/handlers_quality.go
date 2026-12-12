@@ -26,11 +26,15 @@ const (
 	qualityDeltaEvaluatorRevision      = "quality-evaluator-v3"
 	qualityFullLinkedEvaluatorRevision = "quality-evaluator-v4"
 	qualitySchedulerMemoryBackoff      = 5 * time.Minute
+	qualityLinkMetricPublicationSource = storage.QualitySourceAdminLinkMetricOnly
 )
+
+var errLinkMetricPublicationConflict = errors.New("link-metric publication conflict")
 
 type qualityStorage interface {
 	UpsertCrawlQualityResult(ctx context.Context, result storage.CrawlQualityResult) error
 	PublishCrawlQualityEvaluation(ctx context.Context, result storage.CrawlQualityResult, expectedCurrentRevision string) (bool, *storage.CrawlQualityResult, error)
+	PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx context.Context, result storage.CrawlQualityResult, expectedCurrentRevision string) (bool, *storage.CrawlQualityResult, error)
 	EnsureLegacyQualityImported(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
 	GetCrawlQualityResult(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
 	GetPublishedCrawlQualityResult(ctx context.Context, sessionID string) (*storage.CrawlQualityResult, error)
@@ -58,6 +62,7 @@ func (s *Server) qualityStore() (qualityStorage, bool) {
 
 type currentSnapshotStorage interface {
 	GetProjectCurrentSnapshot(ctx context.Context, projectID string) (*storage.ProjectCurrentSnapshot, error)
+	GetPublishedProjectCurrentSnapshot(ctx context.Context, projectID string) (*storage.ProjectCurrentSnapshot, error)
 	GetProjectCurrentSnapshotRevision(ctx context.Context, projectID string, snapshotRevision uint64) (*storage.ProjectCurrentSnapshot, error)
 	CanPromoteCurrentSnapshotSource(ctx context.Context, projectID, candidateSessionID string) (bool, *storage.ProjectCurrentSnapshot, error)
 	ValidateProjectCurrentSnapshotBinding(ctx context.Context, snap storage.ProjectCurrentSnapshot) (*storage.CrawlQualityResult, *storage.PageRankEvidence, error)
@@ -113,6 +118,9 @@ func (s *Server) handleUpdateProjectQualitySettings(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "server_error_confirmations must be between 2 and 10")
 		return
 	}
+	lock := qualityPromotionLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
 	if body.ServerErrorConfirmations == 0 {
 		current, err := s.keyStore.GetProjectQualitySettings(projectID)
 		if err != nil {
@@ -157,6 +165,9 @@ func (s *Server) handleCreateProjectCanary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	body.ProjectID = projectID
+	lock := qualityPromotionLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
 	canary, err := s.keyStore.SaveProjectCanary(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -180,6 +191,9 @@ func (s *Server) handleUpdateProjectCanary(w http.ResponseWriter, r *http.Reques
 	}
 	body.ID = r.PathValue("canaryId")
 	body.ProjectID = projectID
+	lock := qualityPromotionLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
 	canary, err := s.keyStore.SaveProjectCanary(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -196,6 +210,9 @@ func (s *Server) handleDeleteProjectCanary(w http.ResponseWriter, r *http.Reques
 	if !requireProjectAccess(w, r, projectID) {
 		return
 	}
+	lock := qualityPromotionLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := s.keyStore.DeleteProjectCanary(projectID, r.PathValue("canaryId")); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -363,6 +380,12 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 	actionName := "quality_re_evaluate"
 	if body.Preview {
 		actionName = "quality_link_metric_preview"
+	} else if body.PublishLinkMetricOnly {
+		actionName = "quality_link_metric_publish"
+	}
+	if body.Preview && body.PublishLinkMetricOnly {
+		writeError(w, http.StatusBadRequest, "preview and publish_link_metric_only are mutually exclusive")
+		return
 	}
 	sess, err := s.store.GetSession(r.Context(), sessionID)
 	if err != nil {
@@ -379,13 +402,17 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 		return
 	}
 	var current *storage.CrawlQualityResult
-	if body.Preview {
+	if body.Preview || body.PublishLinkMetricOnly {
+		if body.PublishLinkMetricOnly && !isHistoricalLinkMetricSession(*sess) {
+			writeError(w, http.StatusBadRequest, "link-metric publication is only available for historical unstamped Full crawls")
+			return
+		}
 		if !isFullCrawlSession(*sess) {
-			writeError(w, http.StatusBadRequest, "link-metric preview is only available for Full crawls")
+			writeError(w, http.StatusBadRequest, "link-metric evaluation is only available for Full crawls")
 			return
 		}
 		if body.ExpectedEvaluationRevision == "" || body.ExpectedPageRankEvidenceRevision == "" {
-			writeError(w, http.StatusBadRequest, "preview requires expected evaluation and PageRank evidence revisions")
+			writeError(w, http.StatusBadRequest, "link-metric evaluation requires expected evaluation and PageRank evidence revisions")
 			return
 		}
 		current, err = qs.GetPublishedCrawlQualityResult(r.Context(), sessionID)
@@ -397,7 +424,7 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			internalError(w, r, err)
 			return
 		}
-		if body.Preview {
+		if body.Preview || body.PublishLinkMetricOnly {
 			current = nil
 		}
 	}
@@ -415,12 +442,30 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			internalError(w, r, auditErr)
 			return
 		}
-		writeQualityEvaluationConflict(w, body.ExpectedEvaluationRevision, current)
+		if body.PublishLinkMetricOnly {
+			writeLinkMetricPublicationConflict(w)
+		} else {
+			writeQualityEvaluationConflict(w, body.ExpectedEvaluationRevision, current)
+		}
+		return
+	}
+	if !body.Preview && !body.PublishLinkMetricOnly && current != nil && current.Source == qualityLinkMetricPublicationSource &&
+		current.EvaluatorRevision == qualityFullLinkedEvaluatorRevision {
+		if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
+			SessionID: sessionID, Action: actionName, Source: "admin_api", Actor: qualityAuditActor(r),
+			Reason: body.Reason, ExpectedEvaluationRevision: body.ExpectedEvaluationRevision,
+			PreviousEvaluationRevision: currentRevision, ExpectedPageRankEvidenceRevision: body.ExpectedPageRankEvidenceRevision,
+			Status: "rejected", OccurredAt: time.Now().UTC(),
+		}); auditErr != nil {
+			internalError(w, r, auditErr)
+			return
+		}
+		writeError(w, http.StatusConflict, "ordinary re-evaluation cannot replace an explicitly published v4 result")
 		return
 	}
 	var previewBaseline *storage.CrawlSession
 	var previewBaselineQuality *storage.CrawlQualityResult
-	if body.Preview {
+	if body.Preview || body.PublishLinkMetricOnly {
 		previewBaseline, previewBaselineQuality, err = s.pinnedQualityPreviewBaseline(r.Context(), *sess, current)
 		if err != nil {
 			if auditErr := s.recordQualityAction(r.Context(), qs, storage.CrawlQualityActionEvent{
@@ -430,14 +475,16 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 				Status: "conflict", OccurredAt: time.Now().UTC(),
 			}); auditErr != nil {
 				internalError(w, r, auditErr)
+			} else if body.PublishLinkMetricOnly {
+				writeLinkMetricPublicationConflict(w)
 			} else {
-				writeError(w, http.StatusConflict, "quality preview baseline binding is unavailable")
+				writeError(w, http.StatusConflict, "pinned Full baseline binding is unavailable")
 			}
 			return
 		}
 	}
 	evidence, err := qs.LatestPageRankEvidence(r.Context(), sessionID)
-	if !body.Preview && err != nil && (errors.Is(err, storage.ErrNoFinalizedPageRankEvidence) || isNotFoundErr(err)) {
+	if !body.Preview && !body.PublishLinkMetricOnly && err != nil && (errors.Is(err, storage.ErrNoFinalizedPageRankEvidence) || isNotFoundErr(err)) {
 		opts, optionsErr := s.pageRankOptionsForSession(r.Context(), sessionID)
 		if optionsErr != nil {
 			internalError(w, r, optionsErr)
@@ -455,7 +502,11 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			internalError(w, r, auditErr)
 			return
 		}
-		writeError(w, http.StatusConflict, "finalized pagerank evidence is unavailable")
+		if body.PublishLinkMetricOnly {
+			writeLinkMetricPublicationConflict(w)
+		} else {
+			writeError(w, http.StatusConflict, "finalized pagerank evidence is unavailable")
+		}
 		return
 	}
 	if evidence == nil || evidence.State != storage.PageRankEvidenceFinalized {
@@ -472,7 +523,11 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			internalError(w, r, auditErr)
 			return
 		}
-		writeQualityEvidenceConflict(w, "pagerank_evidence_not_finalized", body.ExpectedPageRankEvidenceRevision, evidence)
+		if body.PublishLinkMetricOnly {
+			writeLinkMetricPublicationConflict(w)
+		} else {
+			writeQualityEvidenceConflict(w, "pagerank_evidence_not_finalized", body.ExpectedPageRankEvidenceRevision, evidence)
+		}
 		return
 	}
 	if body.ExpectedPageRankEvidenceRevision != "" && body.ExpectedPageRankEvidenceRevision != evidence.AttemptID {
@@ -485,10 +540,14 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			internalError(w, r, auditErr)
 			return
 		}
-		writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
+		if body.PublishLinkMetricOnly {
+			writeLinkMetricPublicationConflict(w)
+		} else {
+			writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
+		}
 		return
 	}
-	if body.Preview {
+	if body.Preview || body.PublishLinkMetricOnly {
 		storedEvidenceRevision := ""
 		if current != nil {
 			storedEvidenceRevision = current.PageRankEvidenceRevision
@@ -503,7 +562,11 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 				internalError(w, r, auditErr)
 				return
 			}
-			writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
+			if body.PublishLinkMetricOnly {
+				writeLinkMetricPublicationConflict(w)
+			} else {
+				writeQualityEvidenceConflict(w, "pagerank_evidence_revision_conflict", body.ExpectedPageRankEvidenceRevision, evidence)
+			}
 			return
 		}
 	}
@@ -542,6 +605,41 @@ func (s *Server) handleReevaluateSessionQuality(w http.ResponseWriter, r *http.R
 			return
 		}
 		writeJSON(w, storage.QualityReevaluateResponse{Preview: true, Result: result, Evidence: evidence})
+		return
+	}
+	if body.PublishLinkMetricOnly {
+		result, changed, publishErr := s.publishHistoricalLinkMetricQuality(
+			r.Context(), *sess, evidence, currentRevision,
+		)
+		terminalAction := startedAction
+		terminalAction.Status = "applied"
+		if publishErr != nil {
+			terminalAction.Status = "failed"
+			if isQualityConflict(publishErr) {
+				terminalAction.Status = "conflict"
+			}
+		}
+		if result != nil {
+			terminalAction.ResultEvaluationRevision = result.EvaluationRevision
+		}
+		if auditErr := s.recordQualityAction(r.Context(), qs, terminalAction); auditErr != nil {
+			if publishErr != nil {
+				publishErr = fmt.Errorf("link-metric publication failed: %v; terminal audit failed: %w", publishErr, auditErr)
+			} else {
+				publishErr = auditErr
+			}
+		}
+		if publishErr != nil {
+			if isQualityConflict(publishErr) {
+				writeLinkMetricPublicationConflict(w)
+				return
+			}
+			internalError(w, r, publishErr)
+			return
+		}
+		writeJSON(w, storage.QualityReevaluateResponse{
+			PublishLinkMetricOnly: true, Changed: changed, Result: result, Evidence: evidence,
+		})
 		return
 	}
 	result, changed, promotionChanged, promotion, err := s.evaluateAndPublishSessionQuality(r.Context(), *sess, evidence, "admin_re_evaluate", currentRevision, body.Reason)
@@ -614,6 +712,221 @@ func (s *Server) pinnedQualityPreviewBaseline(ctx context.Context, session stora
 	return baseline, quality, nil
 }
 
+func (s *Server) publishHistoricalLinkMetricQuality(ctx context.Context, session storage.CrawlSession, evidence *storage.PageRankEvidence, expectedRevision string) (*storage.CrawlQualityResult, bool, error) {
+	if session.ProjectID == nil || *session.ProjectID == "" || !isHistoricalLinkMetricSession(session) {
+		return nil, false, fmt.Errorf("%w: only historical unstamped Full sessions can publish link-metric quality", errLinkMetricPublicationConflict)
+	}
+	lock := qualityPromotionLock(*session.ProjectID)
+	lock.Lock()
+	defer lock.Unlock()
+	launchGate := manualProjectLaunchGate(*session.ProjectID)
+	launchGate.Lock()
+	defer launchGate.Unlock()
+	lockedSession, eligible, err := s.lockedHistoricalLinkMetricSession(ctx, session.ID, *session.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !eligible {
+		return nil, false, fmt.Errorf("%w: session is no longer terminal and inactive", errLinkMetricPublicationConflict)
+	}
+	session = lockedSession
+	if err := s.validateHistoricalLinkMetricPublicationTarget(ctx, session); err != nil {
+		return nil, false, err
+	}
+	settings, err := s.keyStore.GetProjectQualitySettings(*session.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	if settings == nil || !settings.Enabled {
+		return nil, false, fmt.Errorf("%w: quality gate is disabled", errLinkMetricPublicationConflict)
+	}
+	qs, ok := s.qualityStore()
+	if !ok {
+		return nil, false, fmt.Errorf("quality storage unavailable")
+	}
+	current, err := qs.GetPublishedCrawlQualityResult(ctx, session.ID)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return nil, false, fmt.Errorf("%w: current quality evaluation is unavailable", errLinkMetricPublicationConflict)
+		}
+		return nil, false, err
+	}
+	if current == nil || current.EvaluationRevision != expectedRevision || current.PageRankEvidenceRevision != evidence.AttemptID {
+		return nil, false, fmt.Errorf("%w: current quality or PageRank evidence changed", errLinkMetricPublicationConflict)
+	}
+	baseline, baselineQuality, err := s.pinnedQualityPreviewBaseline(ctx, session, current)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: pinned baseline binding is unavailable", errLinkMetricPublicationConflict)
+	}
+	result, err := s.evaluateSessionQualityResultWithPinnedBaseline(ctx, session, evidence, qualityLinkMetricPublicationSource, baseline, baselineQuality)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := s.validateQualityPublicationRules(session, result); err != nil {
+		return nil, false, err
+	}
+	changed, published, err := qs.PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx, *result, expectedRevision)
+	if err != nil {
+		return nil, false, err
+	}
+	return published, changed, nil
+}
+
+func (s *Server) lockedHistoricalLinkMetricSession(ctx context.Context, sessionID, projectID string) (storage.CrawlSession, bool, error) {
+	var empty storage.CrawlSession
+	if s.manager == nil {
+		return empty, false, fmt.Errorf("%w: crawl manager state is unavailable", errLinkMetricPublicationConflict)
+	}
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return empty, false, fmt.Errorf("%w: session no longer exists", errLinkMetricPublicationConflict)
+		}
+		return empty, false, err
+	}
+	if session == nil || session.ID != sessionID || session.ProjectID == nil || *session.ProjectID != projectID ||
+		!isHistoricalLinkMetricSession(*session) || !qualityEvaluableStatus(session.Status) ||
+		s.manager.IsRunning(sessionID) || s.manager.IsQueued(sessionID) {
+		return empty, false, nil
+	}
+	activeIDs := append(s.manager.QueuedSessions(), s.manager.ActiveSessions()...)
+	seen := make(map[string]struct{}, len(activeIDs))
+	for _, activeID := range activeIDs {
+		if _, exists := seen[activeID]; exists {
+			continue
+		}
+		seen[activeID] = struct{}{}
+		other, err := s.store.GetSession(ctx, activeID)
+		if err != nil {
+			if isNotFoundErr(err) {
+				return empty, false, fmt.Errorf("%w: active crawl session cannot be resolved", errLinkMetricPublicationConflict)
+			}
+			return empty, false, err
+		}
+		if other == nil {
+			return empty, false, fmt.Errorf("%w: active crawl session cannot be resolved", errLinkMetricPublicationConflict)
+		}
+		if other.ProjectID != nil && *other.ProjectID == projectID && isFullCrawlSession(*other) {
+			return empty, false, nil
+		}
+	}
+	return *session, true, nil
+}
+
+func (s *Server) validateHistoricalLinkMetricPublicationTarget(ctx context.Context, session storage.CrawlSession) error {
+	if session.ProjectID == nil || *session.ProjectID == "" || !isHistoricalLinkMetricSession(session) {
+		return fmt.Errorf("%w: session has no project", errLinkMetricPublicationConflict)
+	}
+	cs, ok := s.currentSnapshotStore()
+	if !ok {
+		return fmt.Errorf("%w: current snapshot authority is unavailable", errLinkMetricPublicationConflict)
+	}
+	snapshot, err := cs.GetPublishedProjectCurrentSnapshot(ctx, *session.ProjectID)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return fmt.Errorf("%w: no published current snapshot exists", errLinkMetricPublicationConflict)
+		}
+		if errors.Is(err, storage.ErrCurrentSnapshotBindingConflict) {
+			return fmt.Errorf("%w: published current snapshot binding is malformed", errLinkMetricPublicationConflict)
+		}
+		return err
+	}
+	if snapshot == nil || snapshot.ProjectID != *session.ProjectID || snapshotReferencesQualitySession(*snapshot, session.ID) ||
+		!completePublishedSnapshotBinding(*snapshot) || !qualitySessionPrecedesSnapshotWatermark(session, *snapshot) {
+		return fmt.Errorf("%w: session is current snapshot authority or is not superseded", errLinkMetricPublicationConflict)
+	}
+	sessions, err := s.store.ListSessions(ctx, *session.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, other := range sessions {
+		if other.ID == session.ID || other.ProjectID == nil || *other.ProjectID != *session.ProjectID || !isFullCrawlSession(other) {
+			continue
+		}
+		if other.StartedAt.After(session.StartedAt) || (other.StartedAt.Equal(session.StartedAt) && other.ID > session.ID) {
+			return fmt.Errorf("%w: a newer Full session exists", errLinkMetricPublicationConflict)
+		}
+	}
+	return nil
+}
+
+func completePublishedSnapshotBinding(snapshot storage.ProjectCurrentSnapshot) bool {
+	if snapshot.SourceStartedAt.IsZero() || snapshot.ContentWatermarkStartedAt.IsZero() || snapshot.QualityPromotionStatus != "applied" ||
+		snapshot.QualityBaselineSessionID != snapshot.SourceSessionID ||
+		snapshot.QualityEvaluatorRevision == "" || snapshot.QualityRulesRevision == "" {
+		return false
+	}
+	for _, id := range []string{
+		snapshot.SourceSessionID, snapshot.ContentWatermarkSessionID, snapshot.CurrentSessionID,
+		snapshot.BaselineSessionID, snapshot.QualityBaselineSessionID,
+		snapshot.QualityEvaluationRevision, snapshot.BaselineQualityEvaluationRevision, snapshot.PageRankEvidenceRevision,
+	} {
+		if _, err := uuid.Parse(id); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func qualitySessionPrecedesSnapshotWatermark(session storage.CrawlSession, snapshot storage.ProjectCurrentSnapshot) bool {
+	if session.StartedAt.IsZero() || snapshot.ContentWatermarkStartedAt.IsZero() || session.ID == "" || snapshot.ContentWatermarkSessionID == "" {
+		return false
+	}
+	candidateID, candidateErr := uuid.Parse(session.ID)
+	watermarkID, watermarkErr := uuid.Parse(snapshot.ContentWatermarkSessionID)
+	if candidateErr != nil || watermarkErr != nil {
+		return false
+	}
+	if session.StartedAt.Before(snapshot.ContentWatermarkStartedAt) {
+		return true
+	}
+	return session.StartedAt.Equal(snapshot.ContentWatermarkStartedAt) && candidateID.String() < watermarkID.String()
+}
+
+func snapshotReferencesQualitySession(snapshot storage.ProjectCurrentSnapshot, sessionID string) bool {
+	return snapshot.SourceSessionID == sessionID || snapshot.ContentWatermarkSessionID == sessionID ||
+		snapshot.CurrentSessionID == sessionID || snapshot.BaselineSessionID == sessionID ||
+		snapshot.QualityBaselineSessionID == sessionID || snapshot.LastDeltaSessionID == sessionID
+}
+
+func (s *Server) validateQualityPublicationRules(session storage.CrawlSession, result *storage.CrawlQualityResult) error {
+	if result == nil || session.ProjectID == nil || *session.ProjectID == "" {
+		return fmt.Errorf("%w: quality publication inputs are incomplete", errLinkMetricPublicationConflict)
+	}
+	rulesRevision, err := s.currentQualityRulesRevision(*session.ProjectID)
+	if err != nil {
+		return err
+	}
+	if rulesRevision != result.RulesRevision {
+		return fmt.Errorf("%w: quality rules changed before publication", errLinkMetricPublicationConflict)
+	}
+	return nil
+}
+
+func isPublishedLinkMetricOnlyEvaluation(session storage.CrawlSession, result *storage.CrawlQualityResult) bool {
+	return result != nil && result.SessionID == session.ID && session.ProjectID != nil && result.ProjectID == *session.ProjectID &&
+		isHistoricalLinkMetricSession(session) && result.IsFullCrawl && result.Source == qualityLinkMetricPublicationSource &&
+		result.EvaluatorRevision == qualityFullLinkedEvaluatorRevision
+}
+
+func (s *Server) currentSnapshotReferencesQualitySession(ctx context.Context, projectID, sessionID string) (bool, error) {
+	cs, ok := s.currentSnapshotStore()
+	if !ok {
+		return true, nil
+	}
+	snapshot, err := cs.GetPublishedProjectCurrentSnapshot(ctx, projectID)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if snapshot == nil {
+		return true, nil
+	}
+	return snapshotReferencesQualitySession(*snapshot, sessionID), nil
+}
+
 func qualityAuditActor(r *http.Request) string {
 	auth := apikeys.FromContext(r.Context())
 	if auth == nil {
@@ -650,9 +963,14 @@ func writeQualityEvidenceConflict(w http.ResponseWriter, code, expected string, 
 	})
 }
 
+func writeLinkMetricPublicationConflict(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "link_metric_publication_conflict")
+}
+
 func isQualityConflict(err error) bool {
 	var conflict *storage.QualityEvaluationConflictError
-	return errors.As(err, &conflict)
+	var evidenceConflict *storage.QualityPageRankEvidenceConflictError
+	return errors.As(err, &conflict) || errors.As(err, &evidenceConflict) || errors.Is(err, errLinkMetricPublicationConflict)
 }
 
 func (s *Server) handleProjectCurrentSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -1017,6 +1335,10 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 	if err != nil {
 		return nil, err
 	}
+	canaries, err := s.keyStore.ListProjectCanaries(projectID)
+	if err != nil {
+		return nil, err
+	}
 	isFull := isFullCrawlSession(sess)
 	if evaluatorRevision == "" {
 		evaluatorRevision = expectedQualityEvaluatorRevisionForSession(isFull, sess.Config)
@@ -1053,7 +1375,7 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		result.StaleReasons = []string{staleReason}
 		result.Summary = "Crawl data is untrusted because current finalized PageRank evidence is unavailable."
 		result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "error", staleReason, result.Summary, "pagerank_evidence", 0, 1, 1, true, now))
-		return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+		return finalizeQualityRevision(sess, *settings, canaries, &result)
 	}
 	if !settings.Enabled {
 		result.Status = "warning"
@@ -1061,7 +1383,7 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		result.Trusted = true
 		result.Summary = "Quality gate is disabled for this project."
 		result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "info", "quality_disabled", "Quality gate is disabled for this project.", "", 0, 0, 0, false, now))
-		return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+		return finalizeQualityRevision(sess, *settings, canaries, &result)
 	}
 	if !isFull {
 		if sess.Status == "completed_with_errors" {
@@ -1070,7 +1392,7 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 			result.Trusted = false
 			result.Summary = "Daily Delta completed with storage errors and was not promoted to current snapshot."
 			result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "error", "partial_crawl_errors", result.Summary, "", 0, 0, 0, true, now))
-			return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+			return finalizeQualityRevision(sess, *settings, canaries, &result)
 		}
 		result.IsFullCrawl = false
 		result.Metrics["pages_crawled"] = sess.PagesCrawled
@@ -1116,12 +1438,12 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 			result.Summary = "Daily Delta passed promotion gates and is eligible for current snapshot promotion, but not as a full-crawl baseline."
 		}
 		result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "warning", "partial_crawl", "Daily Delta is not eligible as a full-crawl baseline.", "", 0, 0, 0, false, now))
-		return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+		return finalizeQualityRevision(sess, *settings, canaries, &result)
 	}
 
 	current, err := qs.CrawlQualityMetrics(ctx, sess.ID, settings.PageRankTopN)
 	if err != nil || current == nil {
-		return s.rejectFullCrawlWithMissingMetrics(ctx, qs, sess, *settings, result, "full_metrics_unavailable", now)
+		return rejectFullCrawlWithMissingMetrics(sess, *settings, canaries, result, "full_metrics_unavailable", now)
 	}
 	result.Metrics["html_pages"] = current.HTMLPages
 	result.Metrics["internal_links"] = current.InternalLinks
@@ -1149,7 +1471,6 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		result.Metrics["pagerank_zero_pages"] = evidence.ZeroPageCount
 	}
 
-	canaries, _ := s.keyStore.ListProjectCanaries(projectID)
 	result.Findings = append(result.Findings, s.evaluateCanaries(ctx, qs, sess.ID, projectID, canaries, now)...)
 
 	baseline := pinnedBaseline
@@ -1170,7 +1491,7 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		}
 		baselineMetrics, err := qs.CrawlQualityMetrics(ctx, baseline.ID, settings.PageRankTopN)
 		if err != nil || baselineMetrics == nil {
-			return s.rejectFullCrawlWithMissingMetrics(ctx, qs, sess, *settings, result, "baseline_metrics_unavailable", now)
+			return rejectFullCrawlWithMissingMetrics(sess, *settings, canaries, result, "baseline_metrics_unavailable", now)
 		}
 		baselineLinkCount := baselineMetrics.InternalLinks
 		if result.EvaluatorRevision == qualityFullLinkedEvaluatorRevision {
@@ -1221,14 +1542,14 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		result.Trusted = true
 		result.Summary = "Crawl data is trusted."
 	}
-	return s.finalizeQualityRevision(ctx, qs, sess, *settings, &result)
+	return finalizeQualityRevision(sess, *settings, canaries, &result)
 }
 
-func (s *Server) rejectFullCrawlWithMissingMetrics(ctx context.Context, qs qualityStorage, sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, result storage.CrawlQualityResult, code string, now time.Time) (*storage.CrawlQualityResult, error) {
+func rejectFullCrawlWithMissingMetrics(sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, canaries []apikeys.ProjectCanary, result storage.CrawlQualityResult, code string, now time.Time) (*storage.CrawlQualityResult, error) {
 	result.Trusted, result.Status, result.Score = false, "untrusted", 0
 	result.Summary = "Full crawl is not eligible for promotion: required final quality metrics could not be read."
 	result.Findings = append(result.Findings, qualityFinding(sess.ID, result.ProjectID, "error", code, result.Summary, "", 0, 0, 0, true, now))
-	return s.finalizeQualityRevision(ctx, qs, sess, settings, &result)
+	return finalizeQualityRevision(sess, settings, canaries, &result)
 }
 
 func applyPageRankEvidence(result *storage.CrawlQualityResult, evidence *storage.PageRankEvidence) {
@@ -1244,19 +1565,20 @@ func applyPageRankEvidence(result *storage.CrawlQualityResult, evidence *storage
 	result.PageRankZero = evidence.ZeroPageCount
 }
 
-func (s *Server) finalizeQualityRevision(ctx context.Context, qs qualityStorage, sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, result *storage.CrawlQualityResult) (*storage.CrawlQualityResult, error) {
-	canaries, err := s.keyStore.ListProjectCanaries(result.ProjectID)
-	if err != nil {
-		return nil, err
-	}
+func finalizeQualityRevision(sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, canaries []apikeys.ProjectCanary, result *storage.CrawlQualityResult) (*storage.CrawlQualityResult, error) {
+	var err error
 	result.RulesRevision, err = canonicalQualityRulesRevision(settings, canaries)
 	if err != nil {
 		return nil, err
 	}
-	revisionPayload := strings.Join([]string{
+	revisionParts := []string{
 		result.EvaluatorRevision, sess.ID, result.PageRankEvidenceRevision,
 		result.RulesRevision, result.BaselineEvaluationRevision,
-	}, "\x00")
+	}
+	if result.Source == qualityLinkMetricPublicationSource {
+		revisionParts = append(revisionParts, result.Source)
+	}
+	revisionPayload := strings.Join(revisionParts, "\x00")
 	result.EvaluationRevision = uuid.NewSHA1(uuid.NameSpaceOID, []byte(revisionPayload)).String()
 	for i := range result.Findings {
 		result.Findings[i].EvaluationRevision = result.EvaluationRevision
@@ -1336,6 +1658,56 @@ func (s *Server) evaluateAndPublishSessionQuality(ctx context.Context, sess stor
 	lock := qualityPromotionLock(*sess.ProjectID)
 	lock.Lock()
 	defer lock.Unlock()
+	previous, previousErr := qs.GetCrawlQualityResult(ctx, sess.ID)
+	if previousErr != nil && !isNotFoundErr(previousErr) {
+		return nil, false, false, nil, previousErr
+	}
+	if isPublishedLinkMetricOnlyEvaluation(sess, previous) {
+		launchGate := manualProjectLaunchGate(*sess.ProjectID)
+		launchGate.Lock()
+		defer launchGate.Unlock()
+		lockedSession, eligible, err := s.lockedHistoricalLinkMetricSession(ctx, sess.ID, *sess.ProjectID)
+		if err != nil {
+			return nil, false, false, nil, err
+		}
+		if !eligible {
+			return previous, false, false, nil, nil
+		}
+		sess = lockedSession
+		previous, previousErr = qs.GetCrawlQualityResult(ctx, sess.ID)
+		if previousErr != nil {
+			if isNotFoundErr(previousErr) {
+				return nil, false, false, nil, nil
+			}
+			return nil, false, false, nil, previousErr
+		}
+		if !isPublishedLinkMetricOnlyEvaluation(sess, previous) {
+			return previous, false, false, nil, nil
+		}
+		if err := s.validateHistoricalLinkMetricPublicationTarget(ctx, sess); err != nil {
+			return previous, false, false, nil, err
+		}
+		settings, err := s.keyStore.GetProjectQualitySettings(*sess.ProjectID)
+		if err != nil {
+			return nil, false, false, nil, err
+		}
+		if settings == nil || !settings.Enabled {
+			return previous, false, false, nil, nil
+		}
+		baseline, baselineQuality, err := s.pinnedQualityPreviewBaseline(ctx, sess, previous)
+		if err != nil {
+			return nil, false, false, nil, err
+		}
+		result, err := s.evaluateSessionQualityResultWithPinnedBaseline(ctx, sess, evidence, qualityLinkMetricPublicationSource, baseline, baselineQuality)
+		if err != nil {
+			return nil, false, false, nil, err
+		}
+		if err := s.validateQualityPublicationRules(sess, result); err != nil {
+			return previous, false, false, nil, err
+		}
+		changed, current, err := qs.PublishCrawlQualityEvaluationWithLatestPageRankEvidence(ctx, *result, expectedRevision)
+		return current, changed, false, nil, err
+	}
 	result, err := s.evaluateSessionQualityResult(ctx, sess, evidence, source)
 	if err != nil {
 		return nil, false, false, nil, err
@@ -1579,6 +1951,14 @@ func sanitizeQualityPromotionEvent(event storage.CrawlQualityPromotionEvent) sto
 func isFullCrawlSession(sess storage.CrawlSession) bool {
 	label := strings.ToLower(strings.TrimSpace(sess.Label))
 	return !strings.Contains(label, "daily delta")
+}
+
+func isHistoricalLinkMetricSession(sess storage.CrawlSession) bool {
+	label := strings.TrimSpace(sess.Label)
+	_, idErr := uuid.Parse(sess.ID)
+	return idErr == nil && isFullCrawlSession(sess) &&
+		expectedQualityEvaluatorRevisionForSession(true, sess.Config) == qualityEvaluatorRevision &&
+		!strings.EqualFold(label, storage.CurrentSnapshotLabel) && !strings.EqualFold(label, storage.CurrentBaselineSnapshotLabel)
 }
 
 func (s *Server) evaluateDeltaPromotionGate(ctx context.Context, qs qualityStorage, sess storage.CrawlSession, projectID string, settings apikeys.ProjectQualitySettings, current *storage.CrawlQualityMetrics, now time.Time) []storage.CrawlQualityFinding {
