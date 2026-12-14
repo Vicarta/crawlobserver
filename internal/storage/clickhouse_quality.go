@@ -942,9 +942,12 @@ func (s *Store) CrawlQualityMetrics(ctx context.Context, sessionID string, topN 
 		topN = 20
 	}
 	htmlPredicate := "(" + PageTypeSQLExpression + " = 'html' OR p.content_type ILIKE '%html%')"
+	successfulHTMLPredicate := "(" + PageTypeSQLExpression + " = 'html' AND p.status_code BETWEEN 200 AND 299 AND (" + finalOutcomeHTTPStatus + ") BETWEEN 200 AND 299)"
 	requestIdentity := "if(requested_url = '', url, requested_url)"
 	row := s.conn.QueryRow(ctx, `
-		SELECT uniqExact(`+requestIdentity+`), countIf(`+htmlPredicate+`), countIf(p.status_code = 404),
+		SELECT uniqExact(`+requestIdentity+`), countIf(`+htmlPredicate+`),
+			countIf(`+successfulHTMLPredicate+`),
+			countIf(p.status_code = 404),
 			uniqExactIf(`+requestIdentity+`, `+finalOutcomeHTTPStatus+` BETWEEN 500 AND 599),
 			countIf(p.status_code >= 300 AND p.status_code < 400),
 			countIf(`+htmlPredicate+` AND p.is_indexable = false),
@@ -952,7 +955,7 @@ func (s *Store) CrawlQualityMetrics(ctx context.Context, sessionID string, topN 
 			sum(p.internal_links_out)
 		FROM crawlobserver.pages AS p FINAL WHERE p.crawl_session_id = ?`, sessionID)
 	var metrics CrawlQualityMetrics
-	if err := row.Scan(&metrics.FinalPages, &metrics.HTMLPages, &metrics.Status404, &metrics.Status5xx, &metrics.Redirects, &metrics.Noindex, &metrics.CanonicalMismatch, &metrics.InternalLinks); err != nil {
+	if err := row.Scan(&metrics.FinalPages, &metrics.HTMLPages, &metrics.SuccessfulHTMLPages, &metrics.Status404, &metrics.Status5xx, &metrics.Redirects, &metrics.Noindex, &metrics.CanonicalMismatch, &metrics.InternalLinks); err != nil {
 		return nil, err
 	}
 	row = s.conn.QueryRow(ctx, `

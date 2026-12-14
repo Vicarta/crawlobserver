@@ -79,6 +79,153 @@ func TestFullQualityLinkDropUsesDistinctDestinationMetricWithExistingThresholds(
 	}
 }
 
+func TestFullQualityRejectsZeroSuccessfulHTMLAndReplacesTrustedCurrentPointer(t *testing.T) {
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyStore.Close()
+	project, err := keyStore.CreateProject("zero-successful-html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, sessionID := project.ID, "session-zero-successful-html"
+	session := storage.CrawlSession{
+		ID: sessionID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl",
+		Config: `{"Crawler":{"quality_link_metric_revision":"distinct-linked-html-destinations-v1"}}`,
+	}
+	evidence := &storage.PageRankEvidence{
+		SessionID: sessionID, AttemptID: "evidence-zero-html", State: storage.PageRankEvidenceFinalized,
+		PredicateVersion: storage.PageRankEligiblePredicateVersion,
+	}
+	settings, err := keyStore.GetProjectQualitySettings(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canaries, err := keyStore.ListProjectCanaries(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rulesRevision, err := canonicalQualityRulesRevision(*settings, canaries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRevisionPayload := strings.Join([]string{qualityFullLinkedEvaluatorRevision, session.ID, evidence.AttemptID, rulesRevision, ""}, "\x00")
+	oldRevision := uuid.NewSHA1(uuid.NameSpaceOID, []byte(oldRevisionPayload)).String()
+	oldQuality := &storage.CrawlQualityResult{
+		SessionID: sessionID, ProjectID: projectID, EvaluationRevision: oldRevision,
+		EvaluatorRevision: qualityFullLinkedEvaluatorRevision, PageRankEvidenceRevision: evidence.AttemptID,
+		RulesRevision: rulesRevision, Trusted: true, IsFullCrawl: true, Status: "trusted", Score: 100,
+	}
+	currents := map[string]*storage.CrawlQualityResult{sessionID: oldQuality}
+	promotions := []storage.CrawlQualityPromotionEvent{}
+	publishes := []string{}
+	baselineReads, initCalls := 0, 0
+	snapshot := &storage.ProjectCurrentSnapshot{ProjectID: projectID, SnapshotRevision: 1, CurrentSessionID: sessionID}
+	store := qualitySnapshotServerStore{
+		mockStore: &mockStore{},
+		qualityGateMock: qualityGateMock{
+			metricsBySession: map[string]*storage.CrawlQualityMetrics{
+				sessionID: {HTMLPages: 1, SuccessfulHTMLPages: 0},
+			},
+			successfulHTMLPagesExplicit: map[string]bool{sessionID: true},
+			linkedDestinationsErr:       errors.New("zero-HTML Full must not inspect linked destinations"),
+			currents:                    currents,
+			evidences:                   map[string]*storage.PageRankEvidence{sessionID: evidence},
+			promotions:                  &promotions,
+			publishes:                   &publishes,
+			latestBaselineReads:         &baselineReads,
+		},
+		currentSnapshotGateMock: currentSnapshotGateMock{snapshot: snapshot, initCalls: &initCalls},
+	}
+	srv := &Server{store: store, keyStore: keyStore}
+	preview, err := srv.evaluateSessionQualityResult(context.Background(), session, evidence, "scheduler")
+	expectedRevisionPayload := strings.Join([]string{qualityFullLinkedEvaluatorRevision, session.ID, evidence.AttemptID, rulesRevision, "", "full-successful-html-check-v1", "no_successful_html_pages"}, "\x00")
+	if err != nil || preview.Trusted || preview.Status != "untrusted" || !hasFinding(preview.Findings, "no_successful_html_pages") ||
+		preview.Metrics["html_pages"] != uint64(1) || preview.Metrics["successful_html_pages"] != uint64(0) ||
+		preview.EvaluationRevision != uuid.NewSHA1(uuid.NameSpaceOID, []byte(expectedRevisionPayload)).String() ||
+		preview.EvaluationRevision == oldRevision || baselineReads != 0 {
+		t.Fatalf("zero-success Full was not rejected before comparison: result=%#v baseline_reads=%d err=%v", preview, baselineReads, err)
+	}
+
+	result, changed, promotionChanged, promotion, err := srv.evaluateAndPublishSessionQuality(
+		context.Background(), session, evidence, "scheduler", oldRevision, "repair prior Full verdict",
+	)
+	if err != nil || !changed || !promotionChanged || result == nil || result.EvaluationRevision != preview.EvaluationRevision ||
+		result.Trusted || promotion == nil || promotion.Status != "rejected" || len(publishes) != 1 ||
+		currents[sessionID].EvaluationRevision == oldRevision || currents[sessionID].Trusted ||
+		len(promotions) != 1 || snapshot.SnapshotRevision != 1 || initCalls != 0 {
+		t.Fatalf("zero-success Full did not replace trusted quality pointer without snapshot promotion: result=%#v promotion=%#v current=%#v snapshot=%#v publishes=%#v events=%#v err=%v",
+			result, promotion, currents[sessionID], snapshot, publishes, promotions, err)
+	}
+}
+
+func TestDisabledQualityGateStillRejectsFullWithoutSuccessfulHTML(t *testing.T) {
+	keyStore, err := apikeys.NewStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyStore.Close()
+	project, err := keyStore.CreateProject("disabled-zero-successful-html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, sessionID := project.ID, "session-disabled-zero-html"
+	settings, err := keyStore.GetProjectQualitySettings(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Enabled = false
+	if _, err := keyStore.SaveProjectQualitySettings(*settings); err != nil {
+		t.Fatal(err)
+	}
+	evidence := &storage.PageRankEvidence{
+		SessionID: sessionID, AttemptID: "evidence-disabled-zero-html", State: storage.PageRankEvidenceFinalized,
+		PredicateVersion: storage.PageRankEligiblePredicateVersion,
+	}
+	metrics := &storage.CrawlQualityMetrics{HTMLPages: 1}
+	store := qualityServerStore{
+		mockStore: &mockStore{},
+		qualityGateMock: qualityGateMock{
+			metricsBySession:            map[string]*storage.CrawlQualityMetrics{sessionID: metrics},
+			successfulHTMLPagesExplicit: map[string]bool{sessionID: true},
+		},
+	}
+	srv := &Server{store: store, keyStore: keyStore}
+	session := storage.CrawlSession{ID: sessionID, ProjectID: &projectID, Status: "completed", Label: "Full Crawl"}
+	result, err := srv.evaluateSessionQualityResult(context.Background(), session, evidence, "scheduler")
+	if err != nil || result.Trusted || !hasFinding(result.Findings, "no_successful_html_pages") {
+		t.Fatalf("disabled gate trusted zero-success Full: result=%#v err=%v", result, err)
+	}
+	zeroRevision := result.EvaluationRevision
+
+	metrics.SuccessfulHTMLPages = 1
+	result, err = srv.evaluateSessionQualityResult(context.Background(), session, evidence, "scheduler")
+	if err != nil || !result.Trusted || !hasFinding(result.Findings, "quality_disabled") || hasFinding(result.Findings, "no_successful_html_pages") {
+		t.Fatalf("disabled gate changed its healthy Full behavior: result=%#v err=%v", result, err)
+	}
+	healthyRevision := result.EvaluationRevision
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "missing"},
+		{name: "read error", err: errors.New("quality metrics read failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unavailable := store
+			unavailable.qualityGateMock.metricsBySession = nil
+			unavailable.qualityGateMock.metricsErr = tc.err
+			srv := &Server{store: unavailable, keyStore: keyStore}
+			result, err := srv.evaluateSessionQualityResult(context.Background(), session, evidence, "scheduler")
+			if err != nil || result.Trusted || !hasFinding(result.Findings, "full_metrics_unavailable") ||
+				result.EvaluationRevision == healthyRevision || result.EvaluationRevision == zeroRevision {
+				t.Fatalf("unavailable Full metrics did not yield a distinct blocking verdict: result=%#v err=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestStampedFullEvaluationUsesVersionedLinkMetricAndFailsClosedOnEmptyBaseline(t *testing.T) {
 	keyStore, err := apikeys.NewStore(":memory:")
 	if err != nil {
@@ -2270,31 +2417,33 @@ func hasFinding(findings []storage.CrawlQualityFinding, findingType string) bool
 }
 
 type qualityGateMock struct {
-	matched                  int
-	metrics                  *storage.CrawlQualityMetrics
-	metricsBySession         map[string]*storage.CrawlQualityMetrics
-	linkedDestinations       map[string]uint64
-	linkedDestinationsErr    error
-	linkedDestinationsErrors map[string]error
-	evaluations              map[string]map[string]*storage.CrawlQualityResult
-	publishedReads           *int
-	legacyImportCalls        *int
-	currentReads             *[]string
-	latestBaselineReads      *int
-	current                  *storage.CrawlQualityResult
-	currents                 map[string]*storage.CrawlQualityResult
-	actions                  *[]storage.CrawlQualityActionEvent
-	actionErr                error
-	evidence                 *storage.PageRankEvidence
-	evidences                map[string]*storage.PageRankEvidence
-	adoptCalls               *int
-	publishes                *[]string
-	promotions               *[]storage.CrawlQualityPromotionEvent
-	publishCASExpected       *[]string
-	publishEvidenceConflict  error
-	promotionErr             error
-	trustedBaseline          *storage.CrawlSession
-	trustedBaselines         map[string]*storage.CrawlSession
+	matched                     int
+	metrics                     *storage.CrawlQualityMetrics
+	metricsErr                  error
+	metricsBySession            map[string]*storage.CrawlQualityMetrics
+	successfulHTMLPagesExplicit map[string]bool
+	linkedDestinations          map[string]uint64
+	linkedDestinationsErr       error
+	linkedDestinationsErrors    map[string]error
+	evaluations                 map[string]map[string]*storage.CrawlQualityResult
+	publishedReads              *int
+	legacyImportCalls           *int
+	currentReads                *[]string
+	latestBaselineReads         *int
+	current                     *storage.CrawlQualityResult
+	currents                    map[string]*storage.CrawlQualityResult
+	actions                     *[]storage.CrawlQualityActionEvent
+	actionErr                   error
+	evidence                    *storage.PageRankEvidence
+	evidences                   map[string]*storage.PageRankEvidence
+	adoptCalls                  *int
+	publishes                   *[]string
+	promotions                  *[]storage.CrawlQualityPromotionEvent
+	publishCASExpected          *[]string
+	publishEvidenceConflict     error
+	promotionErr                error
+	trustedBaseline             *storage.CrawlSession
+	trustedBaselines            map[string]*storage.CrawlSession
 }
 
 func (m qualityGateMock) UpsertCrawlQualityResult(context.Context, storage.CrawlQualityResult) error {
@@ -2540,8 +2689,14 @@ type qualitySnapshotServerStore struct {
 }
 
 func (m qualityGateMock) CrawlQualityMetrics(_ context.Context, sessionID string, _ int) (*storage.CrawlQualityMetrics, error) {
+	if m.metricsErr != nil {
+		return nil, m.metricsErr
+	}
 	if metrics := m.metricsBySession[sessionID]; metrics != nil {
 		copyMetrics := *metrics
+		if !m.successfulHTMLPagesExplicit[sessionID] && copyMetrics.SuccessfulHTMLPages == 0 {
+			copyMetrics.SuccessfulHTMLPages = copyMetrics.HTMLPages
+		}
 		if copyMetrics.FinalPages == 0 {
 			copyMetrics.FinalPages = copyMetrics.HTMLPages
 		}
@@ -2551,6 +2706,9 @@ func (m qualityGateMock) CrawlQualityMetrics(_ context.Context, sessionID string
 		return nil, nil
 	}
 	metrics := *m.metrics
+	if !m.successfulHTMLPagesExplicit[sessionID] && metrics.SuccessfulHTMLPages == 0 {
+		metrics.SuccessfulHTMLPages = metrics.HTMLPages
+	}
 	if metrics.FinalPages == 0 {
 		metrics.FinalPages = metrics.HTMLPages
 	}

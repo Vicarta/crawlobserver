@@ -831,6 +831,9 @@ Snapshot зберігається до штатної публікації но�
 
 - Session-level result: trusted, warning або untrusted, score і findings.
 - Порівняння full crawl з останнім trusted full baseline.
+- Full Crawl без успішно отриманих HTML-сторінок (2xx crawl status та 2xx
+  ефективний фінальний status), або без доступних фінальних метрик, є untrusted
+  і не може замінити Current Snapshot, навіть коли Quality Gate вимкнений.
 - Coverage drop/growth thresholds.
 - Full-crawl internal-link drop threshold uses distinct successful HTML
   destinations reached from successful HTML source pages; the prior raw anchor

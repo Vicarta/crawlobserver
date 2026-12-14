@@ -384,6 +384,7 @@ type ProjectCurrentSnapshot struct {
 type CrawlQualityMetrics struct {
 	FinalPages           uint64
 	HTMLPages            uint64
+	SuccessfulHTMLPages  uint64
 	InternalLinks        uint64
 	Status404            uint64
 	Status5xx            uint64

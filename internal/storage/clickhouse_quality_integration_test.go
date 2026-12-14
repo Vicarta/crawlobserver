@@ -190,6 +190,42 @@ func TestDistinctSuccessfulLinkedHTMLDestinations(t *testing.T) {
 	}
 }
 
+func TestCrawlQualityMetricsCountsSuccessfulHTMLPages(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	sessionID := uuid.NewString()
+	cleanup := func() {
+		if err := s.conn.Exec(ctx, "ALTER TABLE crawlobserver.pages DELETE WHERE crawl_session_id = ? SETTINGS mutations_sync = 2", sessionID); err != nil {
+			t.Logf("cleanup pages: %v", err)
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	now := time.Now().UTC()
+	if err := s.InsertPages(ctx, []PageRow{
+		{CrawlSessionID: sessionID, URL: "https://quality.test/old-content", FinalURL: "https://quality.test/old-content", StatusCode: 403, ContentType: "text/html", CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: "https://quality.test/final-403", FinalURL: "https://quality.test/final-403", StatusCode: 200, ContentType: "text/html", OutcomeSourceSessionID: sessionID, OutcomeFinalStatusCode: 403, CrawledAt: now},
+		{CrawlSessionID: sessionID, URL: "https://quality.test/image", FinalURL: "https://quality.test/image", StatusCode: 200, ContentType: "image/png", CrawledAt: now},
+	}); err != nil {
+		t.Fatalf("insert pages: %v", err)
+	}
+
+	metrics, err := s.CrawlQualityMetrics(ctx, sessionID, 20)
+	if err != nil || metrics.HTMLPages != 2 || metrics.SuccessfulHTMLPages != 0 {
+		t.Fatalf("blocked crawl HTML counts = (%#v, %v), want 2 total and zero successful", metrics, err)
+	}
+	if err := s.InsertPages(ctx, []PageRow{{
+		CrawlSessionID: sessionID, URL: "https://quality.test/good", FinalURL: "https://quality.test/good",
+		StatusCode: 200, ContentType: "text/html", CrawledAt: now,
+	}}); err != nil {
+		t.Fatalf("insert successful page: %v", err)
+	}
+	metrics, err = s.CrawlQualityMetrics(ctx, sessionID, 20)
+	if err != nil || metrics.HTMLPages != 3 || metrics.SuccessfulHTMLPages != 1 {
+		t.Fatalf("quality HTML counts = (%#v, %v), want 3 total and 1 successful", metrics, err)
+	}
+}
+
 func TestPublishedCrawlQualityReadDoesNotImportLegacyRows(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

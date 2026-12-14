@@ -1377,6 +1377,16 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		result.Findings = append(result.Findings, qualityFinding(sess.ID, projectID, "error", staleReason, result.Summary, "pagerank_evidence", 0, 1, 1, true, now))
 		return finalizeQualityRevision(sess, *settings, canaries, &result)
 	}
+	var current *storage.CrawlQualityMetrics
+	if isFull {
+		current, err = qs.CrawlQualityMetrics(ctx, sess.ID, settings.PageRankTopN)
+		if err != nil || current == nil {
+			return rejectFullCrawlWithMissingMetrics(sess, *settings, canaries, result, "full_metrics_unavailable", now)
+		}
+		if current.SuccessfulHTMLPages == 0 {
+			return rejectFullCrawlWithNoSuccessfulHTMLPages(sess, *settings, canaries, result, current, now)
+		}
+	}
 	if !settings.Enabled {
 		result.Status = "warning"
 		result.Score = 100
@@ -1441,10 +1451,6 @@ func (s *Server) evaluateSessionQualityResultWithBaseline(ctx context.Context, s
 		return finalizeQualityRevision(sess, *settings, canaries, &result)
 	}
 
-	current, err := qs.CrawlQualityMetrics(ctx, sess.ID, settings.PageRankTopN)
-	if err != nil || current == nil {
-		return rejectFullCrawlWithMissingMetrics(sess, *settings, canaries, result, "full_metrics_unavailable", now)
-	}
 	result.Metrics["html_pages"] = current.HTMLPages
 	result.Metrics["internal_links"] = current.InternalLinks
 	linkMetricName := "internal_links"
@@ -1552,6 +1558,15 @@ func rejectFullCrawlWithMissingMetrics(sess storage.CrawlSession, settings apike
 	return finalizeQualityRevision(sess, settings, canaries, &result)
 }
 
+func rejectFullCrawlWithNoSuccessfulHTMLPages(sess storage.CrawlSession, settings apikeys.ProjectQualitySettings, canaries []apikeys.ProjectCanary, result storage.CrawlQualityResult, metrics *storage.CrawlQualityMetrics, now time.Time) (*storage.CrawlQualityResult, error) {
+	result.Trusted, result.Status, result.Score = false, "untrusted", 0
+	result.Metrics["html_pages"] = metrics.HTMLPages
+	result.Metrics["successful_html_pages"] = metrics.SuccessfulHTMLPages
+	result.Summary = "Full crawl is not eligible for promotion: no successfully fetched HTML pages were found."
+	result.Findings = append(result.Findings, qualityFinding(sess.ID, result.ProjectID, "error", "no_successful_html_pages", result.Summary, "successful_html_pages", float64(metrics.SuccessfulHTMLPages), 0, 1, true, now))
+	return finalizeQualityRevision(sess, settings, canaries, &result)
+}
+
 func applyPageRankEvidence(result *storage.CrawlQualityResult, evidence *storage.PageRankEvidence) {
 	if result == nil || evidence == nil {
 		return
@@ -1577,6 +1592,12 @@ func finalizeQualityRevision(sess storage.CrawlSession, settings apikeys.Project
 	}
 	if result.Source == qualityLinkMetricPublicationSource {
 		revisionParts = append(revisionParts, result.Source)
+	}
+	for _, finding := range result.Findings {
+		if finding.FindingType == "no_successful_html_pages" || finding.FindingType == "full_metrics_unavailable" {
+			revisionParts = append(revisionParts, "full-successful-html-check-v1", finding.FindingType)
+			break
+		}
 	}
 	revisionPayload := strings.Join(revisionParts, "\x00")
 	result.EvaluationRevision = uuid.NewSHA1(uuid.NameSpaceOID, []byte(revisionPayload)).String()
